@@ -1,0 +1,8 @@
+# 控制台后端依赖
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pyserial>=3.5
+
+# 数据分析（可选，只有跑 data_analysis/ 时才需要）
+# pandas>=2.0
+# matplotlib>=3.8

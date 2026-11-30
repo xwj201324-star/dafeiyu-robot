@@ -1,0 +1,50 @@
+{
+  "files": [
+    {
+      "path": "README.md",
+      "rules": [
+        {
+          "id": "item4",
+          "guard": "Token maxxing",
+          "old": "4. 桌面版或 Windows 端用户",
+          "new": "4. 提示词可以「狠」一点：明确要求它 Token maxxing、按高标准验收。机理和 RP 里下强约束类似——约束不够强，它就会挑最省事的路；约束足够强，它才愿意主动多验证几轮。方向不确定时，先用 plan mode 把方案定下来再跑。\n\n5. 桌面版或 Windows 端用户"
+        },
+        {
+          "id": "item5-renumber",
+          "guard": "6. 本包只安装预设行",
+          "old": "\n5. 本包只安装预设行",
+          "new": "\n6. 本包只安装预设行"
+        },
+        {
+          "id": "star",
+          "guard": "如果对你有用",
+          "old": "## 许可证",
+          "new": "## 如果对你有用\n\n欢迎点个 ⭐ star——后续适配方向会参考 star 与反馈来排优先级。\n\n## 许可证"
+        }
+      ]
+    },
+    {
+      "path": "README.en.md",
+      "rules": [
+        {
+          "id": "item4",
+          "guard": "token maxxing",
+          "old": "4. Desktop and Windows users",
+          "new": "4. It pays to be demanding in the prompt: explicitly ask for token maxxing and high-standard acceptance. The mechanism is close to enforcing hard constraints in RP — weak constraints make the agent take the cheapest path, while strong ones make it verify more rounds on its own. When the direction is unclear, settle the plan in plan mode first.\n5. Desktop and Windows users"
+        },
+        {
+          "id": "item5-renumber",
+          "guard": "6. This package installs preset rows only",
+          "old": "\n5. This package installs preset rows only",
+          "new": "\n6. This package installs preset rows only"
+        },
+        {
+          "id": "star",
+          "guard": "If this helps you",
+          "old": "## License",
+          "new": "## If this helps you\n\nA ⭐ star is appreciated — it and the feedback will help decide what to adapt next.\n\n## License"
+        }
+      ]
+    }
+  ]
+}

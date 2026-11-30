@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420mm" height="360mm" viewBox="0 0 420 360">
+<style>
+text{font-family:"Microsoft YaHei","PingFang SC",sans-serif;fill:#111}
+.th{font-size:4.2px;font-weight:700}
+.tb{font-size:5.4px;font-weight:700}
+.ts{font-size:3.2px}
+.ln{stroke:#111;stroke-width:0.5;fill:none}
+.lt{stroke:#777;stroke-width:0.3;fill:none}
+.hid{stroke:#888;stroke-width:0.3;stroke-dasharray:2.4 1.4;fill:none}
+.hid2{stroke:#888;stroke-width:0.3;stroke-dasharray:1.4 1.2;fill:none}
+.inn{stroke:#2a9d6f;stroke-width:0.3;stroke-dasharray:1.6 1.2;fill:none}
+.slope{fill:#eef2f7;stroke:none}
+.tire{fill:#f1f1f1;stroke:#111;stroke-width:0.45}
+.wl{fill:#f7f7f7;stroke:#9a9a9a;stroke-width:0.3}
+.face{fill:#dfeaf7;stroke:#2b6cb0;stroke-width:0.45}
+.faceDash{stroke:#2b6cb0;stroke-width:0.35;stroke-dasharray:1.8 1.2;fill:none}
+.scr{stroke:#2b6cb0;stroke-width:2.4}
+.dim{stroke:#c0392b;stroke-width:0.32;fill:none}
+.dimt{font-size:3.5px;fill:#c0392b;text-anchor:middle}
+.dimt2{font-size:3.8px;fill:#c0392b}
+.ground{stroke:#111;stroke-width:0.9}
+.frame{stroke:#111;stroke-width:0.8;fill:none}
+</style>
+<rect width="420" height="360" fill="#fff"/>
+<text x="25" y="36" class="th">俯视图  TOP（车壳罩住底盘，底板为套件亚克力板）</text>
+<rect x="25" y="74" width="200" height="100" class="ln"/>
+<rect x="27.5" y="74" width="195" height="100" class="hid"/>
+<rect x="198" y="74" width="27" height="100" class="slope"/>
+<line x1="198" y1="74" x2="198" y2="174" class="hid"/>
+<rect x="200.5" y="109" width="22" height="30" class="faceDash"/>
+<rect x="30" y="91.5" width="130" height="65" class="inn"/>
+<rect x="165" y="82.5" width="55" height="83" class="inn"/>
+<text x="95" y="124" class="ts" text-anchor="middle">充电宝 130×65</text>
+<text x="192.5" y="124" class="ts" text-anchor="middle">面包板</text>
+<rect x="43" y="109" width="40" height="30" rx="2" class="hid"/>
+<text x="63" y="126.5" class="ts" text-anchor="middle">舱口</text>
+<rect x="20.5" y="48" width="65" height="26" rx="2" class="tire"/>
+<rect x="20.5" y="174" width="65" height="26" rx="2" class="tire"/>
+<circle cx="203" cy="124" r="10" class="hid2"/>
+<text x="203" y="106" class="ts" text-anchor="middle">万向轮</text>
+<line x1="25" y1="214" x2="225" y2="214" class="dim"/>
+<line x1="25" y1="212.4" x2="25" y2="215.6" class="dim"/>
+<line x1="225" y1="212.4" x2="225" y2="215.6" class="dim"/>
+<text x="125" y="212.1" class="dimt">200</text>
+<line x1="53" y1="79" x2="203" y2="79" class="dim"/>
+<line x1="53" y1="77.4" x2="53" y2="80.6" class="dim"/>
+<line x1="203" y1="77.4" x2="203" y2="80.6" class="dim"/>
+<text x="128" y="77.1" class="dimt">150  轴距</text>
+<line x1="14" y1="48" x2="14" y2="200" class="dim"/>
+<line x1="12.4" y1="48" x2="15.6" y2="48" class="dim"/>
+<line x1="12.4" y1="200" x2="15.6" y2="200" class="dim"/>
+<text x="12.1" y="124" class="dimt" transform="rotate(-90 12.1 124)" text-anchor="middle">152</text>
+<text x="25" y="232" class="th">侧视图  SIDE（后二驱 + 前万向轮）</text>
+<line x1="16" y1="318" x2="234" y2="318" class="ground"/>
+<polygon points="25,306 25,240 198,240 225,278 225,306" class="ln"/>
+<line x1="27.5" y1="288" x2="222.5" y2="288" class="hid"/>
+<line x1="27.5" y1="285" x2="222.5" y2="285" class="hid"/>
+<circle cx="53" cy="285.5" r="32.5" class="wl"/>
+<circle cx="53" cy="285.5" r="5" class="lt"/>
+<circle cx="203" cy="308" r="10" class="hid2"/>
+<polygon points="25,306 25,240 198,240 225,278 225,306" class="ln"/>
+<line x1="222.5" y1="274.49" x2="200.5" y2="243.51" class="scr"/>
+<path d="M225 261 A17 17 0 0 0 215.15 264.14" class="dim"/>
+<text x="195" y="269" class="dimt2">35°</text>
+<text x="85" y="266" class="ts" text-anchor="middle">屏 30×38</text>
+<text x="145" y="296" class="ts" text-anchor="middle">底板 z=30</text>
+<line x1="25" y1="330" x2="225" y2="330" class="dim"/>
+<line x1="25" y1="328.4" x2="25" y2="331.6" class="dim"/>
+<line x1="225" y1="328.4" x2="225" y2="331.6" class="dim"/>
+<text x="125" y="328.1" class="dimt">200</text>
+<line x1="11" y1="240" x2="11" y2="306" class="dim"/>
+<line x1="9.4" y1="240" x2="12.6" y2="240" class="dim"/>
+<line x1="9.4" y1="306" x2="12.6" y2="306" class="dim"/>
+<text x="9.1" y="273" class="dimt" transform="rotate(-90 9.1 273)" text-anchor="middle">66</text>
+<line x1="10.5" y1="253" x2="10.5" y2="318" class="dim"/>
+<line x1="8.9" y1="253" x2="12.1" y2="253" class="dim"/>
+<line x1="8.9" y1="318" x2="12.1" y2="318" class="dim"/>
+<text x="8.6" y="285.5" class="dimt" transform="rotate(-90 8.6 285.5)" text-anchor="middle">Ø65</text>
+<text x="316" y="232" class="th" text-anchor="middle">正视图  FRONT</text>
+<line x1="240" y1="318" x2="396" y2="318" class="ground"/>
+<rect x="266" y="240" width="100" height="66" class="ln"/>
+<line x1="266" y1="278" x2="366" y2="278" class="ln"/>
+<rect x="240" y="253" width="26" height="65" rx="2" class="tire"/>
+<rect x="366" y="253" width="26" height="65" rx="2" class="tire"/>
+<rect x="306" y="290" width="20" height="28" class="hid"/>
+<rect x="301" y="243.5" width="30" height="31" class="face"/>
+<rect x="302" y="247.6" width="28" height="22.8" class="faceDash"/>
+<text x="316" y="284" class="ts" text-anchor="middle">屏 30×38  窗 28×28</text>
+<line x1="240" y1="330" x2="392" y2="330" class="dim"/>
+<line x1="240" y1="328.4" x2="240" y2="331.6" class="dim"/>
+<line x1="392" y1="328.4" x2="392" y2="331.6" class="dim"/>
+<text x="316" y="328.1" class="dimt">152</text>
+<line x1="266" y1="300" x2="366" y2="300" class="dim"/>
+<line x1="266" y1="298.4" x2="266" y2="301.6" class="dim"/>
+<line x1="366" y1="298.4" x2="366" y2="301.6" class="dim"/>
+<text x="316" y="298.1" class="dimt">100</text>
+<line x1="406" y1="240" x2="406" y2="318" class="dim"/>
+<line x1="404.4" y1="240" x2="407.6" y2="240" class="dim"/>
+<line x1="404.4" y1="318" x2="407.6" y2="318" class="dim"/>
+<text x="404.1" y="279" class="dimt" transform="rotate(-90 404.1 279)" text-anchor="middle">78</text>
+<text x="240" y="44" class="th">下料表（纸板 2~3mm，底板不裁）</text>
+<text x="242.5" y="56.3" class="tb">#</text>
+<line x1="250" y1="50" x2="250" y2="153.5" class="lt"/>
+<text x="252.5" y="56.3" class="tb">零件</text>
+<line x1="286" y1="50" x2="286" y2="153.5" class="lt"/>
+<text x="288.5" y="56.3" class="tb">尺寸 mm</text>
+<line x1="384" y1="50" x2="384" y2="153.5" class="lt"/>
+<text x="386.5" y="56.3" class="tb">数</text>
+<rect x="240" y="59" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="66" class="ts">1</text>
+<text x="252.5" y="66" class="ts">侧壁 左/右</text>
+<text x="288.5" y="66" class="ts">200 × 66，前角切 27 × 38</text>
+<text x="386.5" y="66" class="ts">2</text>
+<rect x="240" y="69.5" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="76.5" class="ts">2</text>
+<text x="252.5" y="76.5" class="ts">前脸</text>
+<text x="288.5" y="76.5" class="ts">100 × 28</text>
+<text x="386.5" y="76.5" class="ts">1</text>
+<rect x="240" y="80" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="87" class="ts">3</text>
+<text x="252.5" y="87" class="ts">屏幕斜面</text>
+<text x="288.5" y="87" class="ts">100 × 47，开窗 28 × 28</text>
+<text x="386.5" y="87" class="ts">1</text>
+<rect x="240" y="90.5" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="97.5" class="ts">4</text>
+<text x="252.5" y="97.5" class="ts">后脸</text>
+<text x="288.5" y="97.5" class="ts">100 × 66</text>
+<text x="386.5" y="97.5" class="ts">1</text>
+<rect x="240" y="101" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="108" class="ts">5</text>
+<text x="252.5" y="108" class="ts">顶板</text>
+<text x="288.5" y="108" class="ts">173 × 100，舱口 40 × 30</text>
+<text x="386.5" y="108" class="ts">1</text>
+<rect x="240" y="111.5" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="118.5" class="ts">6</text>
+<text x="252.5" y="118.5" class="ts">轮拱</text>
+<text x="288.5" y="118.5" class="ts">28 × 120 条，弯半圆（内 R≈33）</text>
+<text x="386.5" y="118.5" class="ts">2</text>
+<rect x="240" y="122" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="129" class="ts">7</text>
+<text x="252.5" y="129" class="ts">角撑</text>
+<text x="288.5" y="129" class="ts">20 × 20 三角</text>
+<text x="386.5" y="129" class="ts">6</text>
+<rect x="240" y="132.5" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="139.5" class="ts">8</text>
+<text x="252.5" y="139.5" class="ts">电池隔板</text>
+<text x="288.5" y="139.5" class="ts">130 × 40</text>
+<text x="386.5" y="139.5" class="ts">1</text>
+<rect x="240" y="143" width="155" height="10.5" class="lt"/>
+<text x="242.5" y="150" class="ts">9</text>
+<text x="252.5" y="150" class="ts">底板</text>
+<text x="288.5" y="150" class="ts">用套件亚克力板 195×100，不裁</text>
+<text x="386.5" y="150" class="ts">—</text>
+<rect x="240" y="50" width="155" height="103.5" class="ln"/>
+<text x="240" y="163.5" class="th">说明</text>
+<text x="240" y="170.5" class="ts">底盘：套件亚克力底板 195×100 直接当车厢地板，板面 z=30，车壳罩在外面</text>
+<text x="240" y="176.5" class="ts">轮：Ø65×26 后二驱，轴心 x=-72、高 32.5；万向轮 x=+78，无纸板底</text>
+<text x="240" y="182.5" class="ts">屏：模块 30×38，可视 27.7×27.7，斜面 35°，开窗 28×28</text>
+<text x="240" y="188.5" class="ts">内部：充电宝 130×65 + 面包板 55×83 横放平铺在底板上，不叠放</text>
+<text x="240" y="194.5" class="ts">开孔：后脸 USB/电源键，侧壁轴孔 Ø6×2、话筒孔，侧壁/顶板 喇叭孔</text>
+<text x="240" y="200.5" class="ts">装配：白乳胶 + 热熔胶，四角三角撑；车壳内壁贴住底板边缘定位</text>
+<line x1="25" y1="340" x2="75" y2="340" class="ln"/>
+<line x1="25" y1="340" x2="25" y2="336.5" class="ln"/>
+<line x1="30" y1="340" x2="30" y2="338.2" class="ln"/>
+<line x1="35" y1="340" x2="35" y2="336.5" class="ln"/>
+<line x1="40" y1="340" x2="40" y2="338.2" class="ln"/>
+<line x1="45" y1="340" x2="45" y2="336.5" class="ln"/>
+<line x1="50" y1="340" x2="50" y2="338.2" class="ln"/>
+<line x1="55" y1="340" x2="55" y2="336.5" class="ln"/>
+<line x1="60" y1="340" x2="60" y2="338.2" class="ln"/>
+<line x1="65" y1="340" x2="65" y2="336.5" class="ln"/>
+<line x1="70" y1="340" x2="70" y2="338.2" class="ln"/>
+<line x1="75" y1="340" x2="75" y2="336.5" class="ln"/>
+<text x="25" y="348" class="ts">校准尺 50mm（打印后实测，应为 50mm）</text>
+<rect x="8" y="8" width="404" height="344" class="frame"/>
+<text x="25" y="22" class="tb">大肥鱼 V1.0 外壳 · 三视图与下料表（二驱 + 万向轮）</text>
+<text x="400" y="22" class="ts" text-anchor="end">单位 mm · 1:1 打印</text>
+</svg>

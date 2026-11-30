@@ -1,0 +1,1263 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+大肥鱼 · 控制台 Console 1.0 —— Python 后端
+
+  1) FastAPI + WebSocket，8000 端口，CORS 全开
+  2) pyserial 读 ESP32；读不到用平滑随机数模拟全部数据
+  3) 日志拦截器：关键日志随数据帧推给前端（0.5 秒一帧）
+  4) 新增 POST /api/control —— 遥控（前进/后退/左/右/停）
+  5) 新增 POST /api/chat    —— 文字对话，模拟大模型回复并推给前端
+  6) 新增 warning 字段      —— 距离 < 20cm 时下发"障碍物过近"
+  7) 自带 /api/health、/api/snapshot，浏览器直接打开就能排查
+
+安装：pip install fastapi "uvicorn[standard]" pyserial
+启动：python app.py                 # 默认 COM7，失败自动转模拟
+打开：http://127.0.0.1:8000/
+"""
+
+import argparse
+import asyncio
+import http.client
+import json
+import logging
+import math
+import os
+import random
+import re
+import socket
+import threading
+import time
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+
+import serial
+import serial.tools.list_ports
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+# ============================ 全局常量 ============================
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+SERIAL_BAUD = 115200
+TICK = 0.5
+SERIAL_FRESH = 2.0
+LOG_KEEP = 300
+WARN_DISTANCE = 20.0          # 小于这个距离就发告警
+CONTROL_SPEED = 75            # 遥控速度百分比：实测这套电源 80% 稳、100% 会掉电复位
+SPEED_MAX_SAFE = 80           # 超过这个值就提示用户可能掉电
+# 软启动：本来想用「多条指令模拟斜坡」，但实测会在 120ms 内连续三次重启 MCPWM 定时器，
+# 反而更容易把板子搞挂（2026-11-30 20:05 设备整机失联，需断电重启）。
+# 真正的软启动应该做在固件里（一次 MoveFor 内部用 esp_timer 分档爬升）。
+# 在改固件之前，这里退回单条指令，保持已验证稳定的行为。
+RAMP_STEPS = (1.0,)
+RAMP_GAP = 0.12
+CONTROL_SECONDS = 5           # 单次指令持续秒数（固件侧 1-5 秒截断）：3 秒太短，按住一下就停
+
+# 设备 WiFi 地址：插 USB 时从固件日志 "DFY_IP x.x.x.x" 里自动学，存到 device.json
+DEVICE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "device.json")
+DEVICE_HOST = ""
+START_TS = time.time()
+PORT_HINT = os.environ.get("DFY_PORT", "COM7")
+
+STOP_EVENT = threading.Event()
+
+
+# ============================ 日志拦截器 ============================
+class RingLogHandler(logging.Handler):
+    def __init__(self, maxlen: int = LOG_KEEP):
+        super().__init__()
+        self.buffer = deque(maxlen=maxlen)
+        self.seq = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.seq += 1
+            self.buffer.append({
+                "id": self.seq,
+                "time": time.strftime("%H:%M:%S", time.localtime(record.created)),
+                "level": record.levelname,
+                "message": self.format(record),
+            })
+        except Exception:
+            pass
+
+    def since(self, last_id: int):
+        return [x for x in self.buffer if x["id"] > last_id]
+
+    def tail(self, n: int = 40):
+        return list(self.buffer)[-n:]
+
+
+LOG_BUFFER = RingLogHandler()
+LOG_BUFFER.setFormatter(logging.Formatter("%(message)s"))
+
+_console = logging.StreamHandler()
+_console.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s", "%H:%M:%S"))
+logging.basicConfig(level=logging.INFO, handlers=[_console])
+
+for _name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
+    _lg = logging.getLogger(_name)
+    if LOG_BUFFER not in _lg.handlers:
+        _lg.addHandler(LOG_BUFFER)
+    if _lg.level > logging.INFO or _lg.level == logging.NOTSET:
+        _lg.setLevel(logging.INFO)
+
+log = logging.getLogger("dfy")
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+# ============================ 遥控状态 ============================
+ACTIONS = {
+    "forward": "前进",
+    "backward": "后退",
+    "back": "后退",
+    "left": "左转",
+    "right": "右转",
+    "stop": "停止",
+}
+
+
+class Drive:
+    """手动驾驶：按下后保持 N 秒，超时自动回到 stop（防止车一直跑）"""
+
+    def __init__(self):
+        self.action = "stop"
+        self.until = 0.0
+
+    def set(self, action: str, seconds: float = 3.0):
+        self.action = "backward" if action == "back" else action
+        self.until = time.time() + seconds
+
+    def active(self) -> bool:
+        return time.time() < self.until and self.action != "stop"
+
+    def current(self) -> str:
+        return self.action if self.active() else "stop"
+
+
+DRIVE = Drive()
+
+
+# ============================ 平滑随机数模拟器 ============================
+class Smooth:
+    def __init__(self, value, lo, hi, noise=0.4, alpha=0.18):
+        self.value = float(value)
+        self.lo, self.hi = lo, hi
+        self.noise = noise
+        self.alpha = alpha
+        self.target = float(value)
+
+    def tick(self):
+        if random.random() < 0.05:
+            self.target = random.uniform(self.lo, self.hi)
+        self.value += (self.target - self.value) * self.alpha
+        self.value += random.uniform(-self.noise, self.noise)
+        self.value = clamp(self.value, self.lo, self.hi)
+        return round(self.value, 2)
+
+
+class Simulator:
+    """没接串口时的数据源；手动驾驶会真实改变状态、PWM 和距离"""
+
+    def __init__(self):
+        self.t = 0.0
+        self.voltage = Smooth(5.02, 4.65, 5.25, noise=0.008, alpha=0.10)
+        self.rssi = Smooth(-58, -88, -38, noise=0.9, alpha=0.12)
+        self.mem = Smooth(52, 28, 82, noise=0.6, alpha=0.10)
+        self.lat = Smooth(135, 70, 320, noise=4.0, alpha=0.15)
+        self.pwm_l = Smooth(0, 0, 100, noise=0.3, alpha=0.30)
+        self.pwm_r = Smooth(0, 0, 100, noise=0.3, alpha=0.30)
+        self.dist_val = 90.0
+        self.status = "Standby"
+        self.emotion = "happy"
+        self._next_state_change = 6.0
+        self._state_age = 0.0
+        self.speak_until = 0.0
+        self.speak_emotion = "happy"
+
+    STATUS_POOL = ["Standby", "Run", "Listening", "Thinking", "Speaking"]
+
+    def _emotion_for(self, status):
+        table = {
+            "Standby": ["happy", "neutral", "sleepy"],
+            "Run": ["happy", "surprised", "excited"],
+            "Listening": ["neutral", "happy", "curious"],
+            "Thinking": ["thinking", "neutral"],
+            "Speaking": ["happy", "excited", "neutral"],
+        }
+        return random.choice(table.get(status, ["neutral"]))
+
+    def chat_reply(self, emotion: str, seconds: float = 6.0):
+        """说了一句话之后，状态切 Speaking 一小会儿"""
+        self.speak_emotion = emotion
+        self.speak_until = time.time() + seconds
+        self.status = "Speaking"
+        self.emotion = emotion
+
+    def tick(self, dt):
+        self.t += dt
+        now = time.time()
+        manual = DRIVE.active()
+        drv = DRIVE.current()
+
+        # ---- 状态：聊天 > 手动驾驶 > 随机 ----
+        if now < self.speak_until:
+            self.status = "Speaking"
+            self.emotion = self.speak_emotion
+        elif manual:
+            self.status = "Run"
+            drv_emo = {"forward": "happy", "backward": "neutral",
+                       "left": "curious", "right": "curious"}
+            self.emotion = drv_emo.get(drv, "happy")
+            if drv == "left":
+                self.pwm_l.target, self.pwm_r.target = 34, 62
+            elif drv == "right":
+                self.pwm_l.target, self.pwm_r.target = 62, 34
+            else:
+                self.pwm_l.target = 62
+                self.pwm_r.target = 62
+        else:
+            self._state_age += dt
+            if self._state_age >= self._next_state_change:
+                self._state_age = 0.0
+                self._next_state_change = random.uniform(7.0, 18.0)
+                self.status = random.choice(self.STATUS_POOL)
+                self.emotion = self._emotion_for(self.status)
+                log.info("状态切换 → %s / %s", self.status, self.emotion)
+            self.pwm_l.target = 0.0
+            self.pwm_r.target = 0.0
+
+        # ---- 距离：前进会逼近障碍物，松手慢慢回到基线 ----
+        base = 60 + 55 * math.sin(self.t / 8.0)
+        if drv == "forward":
+            self.dist_val -= 38 * dt
+        elif drv == "backward":
+            self.dist_val += 38 * dt
+        else:
+            self.dist_val += (base - self.dist_val) * min(1.0, 0.6 * dt)
+        self.dist_val = clamp(self.dist_val, 5, 200)
+
+        return {
+            "voltage": self.voltage.tick(),
+            "distance": round(self.dist_val, 1),
+            "status": self.status,
+            "emotion": self.emotion,
+            "wifi_rssi": round(self.rssi.tick()),
+            "memory_usage": self.mem.tick(),
+            "motor_pwm": [round(self.pwm_l.tick()), round(self.pwm_r.tick())],
+            "latency": round(self.lat.tick()),
+            "uptime": round(time.time() - START_TS),
+        }
+
+
+SIM = Simulator()
+
+
+# ============================ 串口 ============================
+class SerialState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.connected = False
+        self.port = None
+        self.last_ts = 0.0
+        self.data = {}
+        self.ser = None
+
+    def update(self, d: dict):
+        with self.lock:
+            self.data.update(d)
+            self.last_ts = time.time()
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.data), self.last_ts
+
+    def send_line(self, text: str) -> bool:
+        with self.lock:
+            if not self.ser:
+                return False
+            try:
+                self.ser.write((text + "\n").encode("utf-8"))
+                self.ser.flush()
+                return True
+            except Exception:
+                return False
+
+
+SERIAL = SerialState()
+
+
+# ============================ 设备 WiFi 通道 ============================
+class WifiState:
+    """设备自己开的 HTTP 小服务（GET /api/telemetry、/api/control）"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.data = {}
+        self.last_ts = 0.0
+        self.fails = 0
+
+    def update(self, d: dict):
+        with self.lock:
+            self.data.update(d)
+            self.last_ts = time.time()
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.data), self.last_ts
+
+
+WIFI = WifiState()
+
+
+def load_device_host():
+    global DEVICE_HOST
+    try:
+        with open(DEVICE_FILE, "r", encoding="utf-8-sig") as f:
+            DEVICE_HOST = (json.load(f).get("host") or "").strip()
+    except Exception:
+        DEVICE_HOST = ""
+    if DEVICE_HOST:
+        log.info("已记住设备 WiFi 地址：%s", DEVICE_HOST)
+
+
+def save_device_host(host: str):
+    try:
+        with open(DEVICE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"host": host, "ts": round(time.time(), 3)}, f, ensure_ascii=False)
+    except Exception as e:
+        log.warning("保存 device.json 失败：%s", e)
+
+
+def http_get(url: str, timeout: float = 1.5) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "dfy-monitor"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
+# 设备只有一个 httpd，而且 WiFi 还开着省电模式：并发敲门必然超时。
+# 所有对设备的请求都串行化 + 复用同一条 keep-alive 连接。
+HTTP_LOCK = threading.Lock()
+_conn = None
+
+
+def device_get(path: str, timeout: float = 2.0) -> str:
+    global _conn
+    with HTTP_LOCK:
+        last_err = None
+        for _ in range(2):
+            try:
+                if _conn is None:
+                    _conn = http.client.HTTPConnection(DEVICE_HOST, 80, timeout=timeout)
+                _conn.request("GET", path)
+                resp = _conn.getresponse()
+                body = resp.read().decode("utf-8", "ignore")
+                if resp.status != 200:
+                    raise RuntimeError("HTTP %d" % resp.status)
+                return body
+            except Exception as e:
+                last_err = e
+                try:
+                    if _conn:
+                        _conn.close()
+                except Exception:
+                    pass
+                _conn = None
+        raise last_err if last_err else RuntimeError("device request failed")
+
+
+def local_prefix() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ".".join(ip.split(".")[:3])
+    except Exception:
+        return ""
+
+
+def discover_device(prefix: str = "", timeout: float = 0.35) -> str:
+    """扫一遍本网段，找 /api/telemetry 返回我们那段 JSON 的设备（DHCP 换 IP 也能找回来）"""
+    if not prefix:
+        prefix = local_prefix()
+    if not prefix:
+        return ""
+
+    def probe(i):
+        ip = "%s.%d" % (prefix, i)
+        s = socket.socket()
+        s.settimeout(timeout)
+        try:
+            s.connect((ip, 80))
+        except Exception:
+            return ""
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+        try:
+            body = http_get("http://%s/api/telemetry" % ip, 1.0)
+            return ip if '"pwm_l"' in body else ""
+        except Exception:
+            return ""
+
+    with ThreadPoolExecutor(max_workers=64) as ex:
+        for r in ex.map(probe, range(1, 255)):
+            if r:
+                return r
+    return ""
+
+
+def wifi_worker():
+    """串口不在时，改从设备的 HTTP 接口拉数据（0.5 秒一次）"""
+    last_discover = 0.0
+    while not STOP_EVENT.is_set():
+        try:
+            _, s_ts = SERIAL.snapshot()
+            serial_ok = SERIAL.connected and (time.time() - s_ts) < SERIAL_FRESH
+            host = DEVICE_HOST
+            if host and not serial_ok:
+                parsed = parse_line(device_get("/api/telemetry", 1.5))
+                if parsed:
+                    if WIFI.fails:
+                        log.info("WiFi 通道恢复（%s）", host)
+                    WIFI.fails = 0
+                    WIFI.update(parsed)
+        except Exception:
+            WIFI.fails += 1
+            now = time.time()
+            if WIFI.fails == 4:
+                log.warning("WiFi 通道连不上 %s → 扫描网段找设备…", DEVICE_HOST)
+            # 之前写成 fails in (6,60)，扫完一次就再也不扫了；改成按时间重试
+            if WIFI.fails >= 4 and (now - last_discover) > 20:
+                last_discover = now
+                found = discover_device()
+                if found and found != DEVICE_HOST:
+                    globals()["DEVICE_HOST"] = found
+                    save_device_host(found)
+                    log.info("扫描到设备新地址：%s（DHCP 换了 IP，已更新）", found)
+                    WIFI.fails = 0
+        time.sleep(0.5)
+
+KV_RE = re.compile(r"([A-Za-z_]{2,20})\s*[=:]\s*([-+]?\d*\.?\d+|[A-Za-z_]{2,20})")
+ALIAS = {
+    "v": "voltage", "volt": "voltage", "bat": "voltage",
+    "dist": "distance", "sonar": "distance",
+    "rssi": "wifi_rssi", "wifi": "wifi_rssi",
+    "mem": "memory_usage", "ram": "memory_usage",
+    "lat": "latency", "ping": "latency",
+    "pwm_l": "pwm_l", "pwm_r": "pwm_r",
+    "pwm": "pwm", "up": "uptime", "st": "status", "emo": "emotion",
+}
+NUM_KEYS = {"voltage", "distance", "wifi_rssi", "memory_usage", "latency", "uptime",
+            "pwm_l", "pwm_r", "pwm"}
+
+
+def _finish(out: dict) -> dict:
+    """收尾：把 pwm_l/pwm_r 合成 motor_pwm（JSON 分支也要走这一步）"""
+    if "pwm_l" in out and "pwm_r" in out:
+        out["motor_pwm"] = [int(out.pop("pwm_l")), int(out.pop("pwm_r"))]
+    return out
+
+
+def parse_line(line: str) -> dict:
+    out = {}
+    line = line.strip()
+    if not line:
+        return out
+    if line.startswith("{"):
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    key = ALIAS.get(k, k)
+                    if key in NUM_KEYS:
+                        try:
+                            out[key] = float(v)
+                        except Exception:
+                            pass
+                    elif key in ("status", "emotion"):
+                        out[key] = str(v)
+                return _finish(out)
+        except Exception:
+            pass
+    for k, v in KV_RE.findall(line):
+        key = ALIAS.get(k.lower(), k.lower())
+        if key in NUM_KEYS:
+            try:
+                out[key] = float(v)
+            except Exception:
+                pass
+        elif key in ("status", "emotion"):
+            out[key] = v
+    if "pwm_l" in out and "pwm_r" in out:
+        out["motor_pwm"] = [int(out.pop("pwm_l")), int(out.pop("pwm_r"))]
+    return out
+
+
+def pick_port(hint: str):
+    if hint:
+        return hint
+    ports = [p.device for p in serial.tools.list_ports.comports()]
+    if not ports:
+        return None
+    prefer = [p for p in ports if re.search(r"(CH340|CP210|USB|JTAG|Serial)", p, re.I)]
+    return (prefer or ports)[0]
+
+
+def serial_worker(hint: str):
+    last_err = None
+    retry = 0
+    while not STOP_EVENT.is_set():
+        port = pick_port(hint)
+        if not port:
+            SERIAL.connected = False
+            if last_err != "noport":
+                last_err = "noport"
+                log.warning("没找到任何串口 → 先用模拟数据，插上设备后每 10 秒自动重试")
+            time.sleep(10)
+            continue
+        try:
+            ser = serial.Serial(port, SERIAL_BAUD, timeout=1)
+            SERIAL.connected = True
+            SERIAL.port = port
+            SERIAL.ser = ser
+            last_err = None
+            retry = 0
+            log.info("串口 %s 已连接（%d bps），开始读取真实数据", port, SERIAL_BAUD)
+            while not STOP_EVENT.is_set():
+                raw = ser.readline()
+                if not raw:
+                    continue
+                text = raw.decode("utf-8", "ignore").strip()
+                if "DFY_IP" in text:
+                    m = re.search(r"DFY_IP\s+(\d+\.\d+\.\d+\.\d+)", text)
+                    if m:
+                        host = m.group(1)
+                        if host != DEVICE_HOST:
+                            globals()["DEVICE_HOST"] = host
+                            save_device_host(host)
+                            log.info("设备 WiFi 地址已记录：%s（拔掉 USB 会自动切到 WiFi）", host)
+                parsed = parse_line(text)
+                if parsed:
+                    SERIAL.update(parsed)
+                else:
+                    log.debug("设备原始输出：%s", text[:120])
+            SERIAL.ser = None
+            ser.close()
+        except Exception as e:
+            SERIAL.connected = False
+            SERIAL.ser = None
+            msg = "%s: %s" % (type(e).__name__, e)
+            if msg != last_err:
+                last_err = msg
+                retry = 0
+                log.warning("串口 %s 不可用（%s）→ 回落模拟数据，每 10 秒自动重试", port, msg)
+            else:
+                retry += 1
+                if retry % 6 == 0:
+                    log.info("串口 %s 仍不可用，已重试 %d 次（%s）", port, retry, msg)
+            time.sleep(10)
+
+
+# ============================ 广播 ============================
+class Hub:
+    def __init__(self):
+        self.clients = set()
+
+    async def send(self, ws, payload: str):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            self.clients.discard(ws)
+
+    async def broadcast(self, payload: str):
+        for ws in list(self.clients):
+            await self.send(ws, payload)
+
+
+HUB = Hub()
+LAST_FRAME = {"type": "data", "mode": "sim", "logs": []}
+CHAT_HISTORY = deque(maxlen=30)
+HISTORY = deque(maxlen=4000)          # 最近约 33 分钟的完整帧，供 CSV 导出
+
+
+# ============================ 录制 / 回放 ============================
+class Recorder:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.recording = False
+        self.playing = False
+        self.abort = False
+        self.events = []
+        self.t0 = 0.0
+
+
+REC = Recorder()
+
+
+# ============================ 电量估算 ============================
+class Battery:
+    """按真实时间积分估算：基础功耗 + 电机按占空比 + WiFi"""
+
+    def __init__(self, capacity_mah=2500):
+        self.capacity = capacity_mah
+        # 充电宝标的是电芯容量（3.7V），输出是 5V 还要升压损耗：
+        # 等效 5V 可用容量 = 标称 × 3.7/5 × 效率(0.85)
+        self.effective_mah = capacity_mah * 3.7 / 5.0 * 0.85
+        self.used_mah = 0.0
+        self.last = time.time()
+        self._loaded = False
+
+    def _path(self):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "battery.json")
+
+    def _load(self):
+        """后端重启不该把电量重置成 100%，从磁盘恢复"""
+        self._loaded = True
+        try:
+            with open(self._path(), "r", encoding="utf-8-sig") as f:
+                d = json.load(f)
+            self.used_mah = float(d.get("used_mah", 0.0))
+            if time.time() - float(d.get("ts", 0)) > 3600 * 12:
+                self.used_mah = 0.0      # 超过 12 小时没动，当作充满过
+            log.info("电量模型恢复：已用 %.0f mAh / %d mAh", self.used_mah, self.capacity)
+        except Exception:
+            self.used_mah = 0.0
+
+    def _save(self):
+        try:
+            with open(self._path(), "w", encoding="utf-8") as f:
+                json.dump({"used_mah": round(self.used_mah, 2), "ts": time.time(),
+                           "capacity": self.capacity}, f)
+        except Exception:
+            pass
+
+    def tick(self, pwm_avg, mode):
+        if not self._loaded:
+            self._load()
+        now = time.time()
+        dt = max(0.0, min(now - self.last, 5.0))
+        self.last = now
+        base = 170.0                      # ESP32 + 屏 + 麦克风
+        motor = pwm_avg * 2.2             # 两个 TT 电机，按占空比估
+        wifi = 55.0 if mode in ("wifi", "serial") else 0.0
+        drain = base + motor + wifi
+        self.used_mah += drain * dt / 3600.0
+        left = max(0.0, self.effective_mah - self.used_mah)
+        pct = 100.0 * left / self.effective_mah
+        minutes = (left / drain * 60.0) if drain > 0 else 0.0
+        if now - getattr(self, "_last_save", 0) > 30:
+            self._last_save = now
+            self._save()
+        return {
+            "percent": round(pct, 1),
+            "drain_ma": round(drain),
+            "minutes_left": round(minutes),
+            "capacity_mah": self.capacity,
+            "effective_mah": round(self.effective_mah),
+        }
+
+
+BATTERY = Battery()
+_LAST_UPTIME = {}          # 用来自查"设备有没有偷偷重启"
+
+
+def build_frame(logs):
+    now = time.time()
+    serial_data, last_ts = SERIAL.snapshot()
+    wifi_data, wifi_ts = WIFI.snapshot()
+    use_serial = SERIAL.connected and (now - last_ts) < SERIAL_FRESH
+    use_wifi = (not use_serial) and wifi_ts > 0 and (now - wifi_ts) < SERIAL_FRESH
+
+    # 模拟器一直在跑：既是没有真机时的数据源，也是真机缺字段时的兜底
+    # （这套硬件没有电压检测、没有超声波，voltage / distance 永远是模拟值）
+    sim = SIM.tick(TICK)
+
+    if use_serial or use_wifi:
+        src = serial_data if use_serial else wifi_data
+        build_frame._warned = False
+        frame = {
+            "voltage": src.get("voltage", sim["voltage"]),
+            "distance": src.get("distance", sim["distance"]),
+            "status": src.get("status", sim["status"]),
+            "emotion": src.get("emotion", sim["emotion"]),
+            "wifi_rssi": src.get("wifi_rssi", sim["wifi_rssi"]),
+            "memory_usage": src.get("memory_usage", sim["memory_usage"]),
+            "motor_pwm": src.get("motor_pwm", sim["motor_pwm"]),
+            "latency": src.get("latency", sim["latency"]),
+            "uptime": src.get("uptime", sim["uptime"]),
+            "mode": "serial" if use_serial else "wifi",
+            "sim_fields": [k for k in ("voltage", "distance", "latency") if k not in src],
+        }
+    else:
+        if SERIAL.connected and not getattr(build_frame, "_warned", False):
+            build_frame._warned = True
+            log.warning("串口在线但 2 秒内没收到有效数据 → 先显示模拟值（固件需打印 JSON 行）")
+        elif not SERIAL.connected:
+            build_frame._warned = False
+        frame = sim
+        frame["mode"] = "sim"
+        frame["sim_fields"] = ["voltage", "distance", "latency"]
+
+    dist = frame["distance"]
+
+    # 告警只在"距离是真实传感器数据"时才发。
+    # 真机没有超声波，distance 是模拟值——用假数据锁住真摇杆是错的
+    # （表现：按前进走两下就被强制 stop，其他方向却没事）。
+    if use_serial:
+        dist_is_real = "distance" in serial_data
+    elif use_wifi:
+        dist_is_real = "distance" in wifi_data
+    else:
+        dist_is_real = False          # 纯模拟模式：保留告警用于演示
+
+    frame["warning"] = "障碍物过近" if (dist_is_real or not (use_serial or use_wifi)) and dist < WARN_DISTANCE else None
+    frame["drive"] = DRIVE.current()
+    pwm_avg = sum(frame.get("motor_pwm") or [0, 0]) / 2.0
+    frame["battery"] = BATTERY.tick(pwm_avg, frame.get("mode", "sim"))
+
+    # 掉电复位检测：设备重启会让 uptime 归零，这是供电不足最硬的证据
+    up = frame.get("uptime")
+    if isinstance(up, (int, float)):
+        prev = _LAST_UPTIME.get("v")
+        if prev is not None and up < prev - 5:
+            log.warning("⚠ 设备重启了！uptime %d → %d —— 掉电复位，多半是电机电流把 5V 拉塌（速度调低或换大电流电源）",
+                        int(prev), int(up))
+        _LAST_UPTIME["v"] = up
+    # 真机上电机在转，但设备的语音状态还是 Idle，面板会显示 Standby 对不上：
+    # 这里按遥控状态补一个 Run，只在设备没进入说话/聆听时生效
+    if frame["drive"] != "stop" and frame.get("status") in ("Standby", "Idle", "Unknown"):
+        frame["status"] = "Run"
+        frame["emotion"] = "happy"
+    frame.update({
+        "type": "data",
+        "ts": round(now, 3),
+        "clients": len(HUB.clients),
+        "logs": logs,
+    })
+    return frame
+
+
+async def sampler():
+    cursor = 0
+    await asyncio.sleep(0.2)
+    while True:
+        await asyncio.sleep(TICK)
+        try:
+            logs = LOG_BUFFER.since(cursor)
+            if logs:
+                cursor = logs[-1]["id"]
+            frame = build_frame(logs)
+            LAST_FRAME.clear()
+            LAST_FRAME.update(frame)
+            HISTORY.append({
+                "ts": frame["ts"], "mode": frame["mode"],
+                "voltage": frame["voltage"], "distance": frame["distance"],
+                "status": frame["status"], "emotion": frame["emotion"],
+                "wifi_rssi": frame["wifi_rssi"], "memory_usage": frame["memory_usage"],
+                "pwm_left": (frame.get("motor_pwm") or [0, 0])[0],
+                "pwm_right": (frame.get("motor_pwm") or [0, 0])[1],
+                "latency": frame["latency"], "uptime": frame["uptime"],
+                "warning": frame.get("warning") or "",
+                "drive": frame.get("drive") or "",
+            })
+            await HUB.broadcast(json.dumps(frame, ensure_ascii=False))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.error("采样循环异常：%s", e)
+
+
+# ============================ 模拟大模型回复 ============================
+REPLY_RULES = [
+    (("你好", "在吗", "hello", "hi", "喂"), [
+        "在呢，我一直在看着屏幕。",
+        "来了来了，有什么要我看的？",
+        "我在这儿，红灯没亮，一切正常。",
+    ]),
+    (("前进", "往前", "走"), [
+        "好，我往前挪一点，你盯着距离那根线。",
+        "收到，前进。记得看障碍告警。",
+    ]),
+    (("停", "别动", "暂停"), [
+        "停了，轮子不转了。",
+        "已经刹住，你说下一步。",
+    ]),
+    (("左转", "往左", "向左"), [
+        "往左拐了，你看着两边轮子的差速。",
+        "左转，慢点，别蹭到墙。",
+    ]),
+    (("右转", "往右", "向右"), [
+        "右转，走。",
+        "往右，我看着呢。",
+    ]),
+    (("后退", "往后", "倒退"), [
+        "往后退一点，你盯着后面。",
+        "倒退中，别怼到东西。",
+    ]),
+    (("好看", "厉害", "棒", "帅"), [
+        "嘿嘿，这个终端我可是照着科幻片搭的。",
+        "夸我就收下了，继续给你表演。",
+    ]),
+    (("日志", "报错", "bug", "错误"), [
+        "日志我盯着呢，红色那行就是问题，要我帮你翻？",
+        "有 ERROR 的话会在下面终端闪红，你可以直接清屏再看。",
+    ]),
+    (("大肥鱼",), [
+        "到，我是大肥鱼，这条鱼专门给你看数据。",
+    ]),
+]
+REPLY_FALLBACK = [
+    "收到：「{}」。我先记下了。",
+    "嗯，我在听。关于「{}」我还在想。",
+    "「{}」这件事，等我腾出算力再细说。",
+    "你说「{}」的时候，我的情绪灯动了一下。",
+]
+
+EMOTION_RULES = [
+    (("哈哈", "开心", "太好了", "棒", "谢谢", "喜欢"), "happy"),
+    (("生气", "烦", "烂", "垃圾", "讨厌"), "angry"),
+    (("怕", "危险", "小心", "撞"), "surprised"),
+    (("为什么", "怎么", "吗？", "吗?"), "thinking"),
+    (("难过", "累", "想哭"), "sad"),
+]
+
+
+def pick_reply(text: str) -> str:
+    low = text.lower()
+    for keys, pool in REPLY_RULES:
+        for k in keys:
+            if k in low:
+                return random.choice(pool)
+    return random.choice(REPLY_FALLBACK).format(text[:18])
+
+
+def pick_emotion(text: str) -> str:
+    for keys, emo in EMOTION_RULES:
+        for k in keys:
+            if k in text:
+                return emo
+    return "happy"
+
+
+# ============================ FastAPI ============================
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    log.info("大肥鱼监控后端启动中… 端口 8000")
+    load_device_host()
+    threading.Thread(target=serial_worker, args=(PORT_HINT,), daemon=True).start()
+    threading.Thread(target=wifi_worker, daemon=True).start()
+    task = asyncio.create_task(sampler())
+    log.info("端口 8000 正在监听 → http://127.0.0.1:8000/")
+    log.info("接口：/api/health  /api/snapshot  /api/control  /api/chat  ws /ws")
+    yield
+    log.info("后端关闭中…")
+    STOP_EVENT.set()
+    task.cancel()
+
+
+app = FastAPI(title="大肥鱼 · 控制台 Console 1.0", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ControlIn(BaseModel):
+    action: str = ""
+    speed: int | None = None      # 可选：临时指定速度 0-100，不传就用 CONTROL_SPEED
+
+
+class SpeedIn(BaseModel):
+    speed: int = 75
+
+
+class ChatIn(BaseModel):
+    text: str | None = None
+    message: str | None = None
+
+
+@app.get("/api/health")
+async def health():
+    serial_data, last_ts = SERIAL.snapshot()
+    wifi_data, wifi_ts = WIFI.snapshot()
+    serial_ok = SERIAL.connected and (time.time() - last_ts) < SERIAL_FRESH
+    wifi_ok = wifi_ts > 0 and (time.time() - wifi_ts) < SERIAL_FRESH
+    batt = LAST_FRAME.get("battery") or {}
+    return JSONResponse({
+        "ok": True,
+        "version": "1.0.0",
+        "uptime": round(time.time() - START_TS),
+        "mode": "serial" if serial_ok else ("wifi" if wifi_ok else "sim"),
+        "serial_connected": SERIAL.connected,
+        "serial_port": SERIAL.port,
+        "device_host": DEVICE_HOST,
+        "clients": len(HUB.clients),
+        "logs_cached": len(LOG_BUFFER.buffer),
+        "drive": DRIVE.current(),
+        "battery": batt,
+        "recording": REC.recording,
+        "playing": REC.playing,
+        "recorded": len(REC.events),
+        # 四灯自检：每一环单独判定
+        "lights": {
+            "backend": True,
+            "serial": bool(serial_ok),
+            "wifi": bool(wifi_ok),
+            "device": bool(serial_ok or wifi_ok),
+        },
+    })
+
+
+@app.get("/api/snapshot")
+async def snapshot():
+    return JSONResponse(LAST_FRAME)
+
+
+async def _send_steps(action: str, speed: int):
+    """软启动：把一条指令拆成几档速度发下去，压住电机启动冲击电流。
+    stop 不拆，立刻发（安全优先）。"""
+    if action == "stop":
+        steps = [0]
+    else:
+        steps = []
+        for k in RAMP_STEPS:
+            sp = max(1, min(100, int(round(speed * k))))
+            if not steps or sp != steps[-1]:
+                steps.append(sp)
+
+    for i, sp in enumerate(steps):
+        if i:
+            await asyncio.sleep(RAMP_GAP)
+        payload = json.dumps({
+            "type": "control", "action": action, "speed": sp, "seconds": CONTROL_SECONDS,
+        })
+        if SERIAL.send_line(payload):
+            continue
+        if DEVICE_HOST:
+            path = "/api/control?action=%s&speed=%d&seconds=%d" % (action, sp, CONTROL_SECONDS)
+            try:
+                resp = await asyncio.to_thread(device_get, path, 2.0)
+                if '"ok":true' not in resp:
+                    log.warning("「%s」被设备拒绝了（%s）——检查固件版本", ACTIONS.get(action, action), resp[:40])
+                    return
+            except Exception as e:
+                log.warning("「%s」没送到车（%s）——多半是供电不稳或 WiFi 抖动，车会按上一条指令继续走，5 秒后自停",
+                            ACTIONS.get(action, action), e)
+                return
+        else:
+            return
+
+
+async def apply_control(action: str, speed: int, source: str = "remote"):
+    """真正下发一条遥控指令（串口优先，否则走 WiFi）。/api/control 和 /api/chat 共用。"""
+    with REC.lock:
+        if REC.recording and source != "replay":
+            REC.events.append({"t": round(time.time(), 3), "action": action, "speed": speed})
+    DRIVE.set(action, CONTROL_SECONDS)
+
+    if action == "stop":
+        # 停车必须立刻、不等软启动
+        payload = json.dumps({"type": "control", "action": "stop", "speed": 0,
+                              "seconds": CONTROL_SECONDS})
+        sent = SERIAL.send_line(payload)
+        via = "serial" if sent else "sim"
+        if not sent and DEVICE_HOST:
+            sent = True
+            via = "wifi"
+            asyncio.create_task(_send_steps("stop", 0))
+    else:
+        # 软启动：先回执，再在后台按 40% → 72% → 100% 递进
+        via = "serial" if SERIAL.connected else ("wifi" if DEVICE_HOST else "sim")
+        sent = via != "sim"
+        asyncio.create_task(_send_steps(action, speed))
+
+    mode = "serial" if SERIAL.connected else ("wifi" if via == "wifi" else "sim")
+    log.info("遥控指令 %s（%s，速度 %d%%，来源 %s）→ %s", ACTIONS.get(action, action), mode, speed, source,
+             "串口" if via == "serial" else ("WiFi" if via == "wifi" else "模拟"))
+
+    await HUB.broadcast(json.dumps({
+        "type": "ack", "action": action, "cn": ACTIONS.get(action, action),
+        "mode": mode, "via": via, "source": source, "ts": round(time.time(), 3),
+    }, ensure_ascii=False))
+    return mode, via, sent
+
+
+# 聊天里认得出的动作词
+CHAT_INTENTS = [
+    (("前进", "往前", "向前", "往前走", "forward", "go"), "forward"),
+    (("后退", "往后", "倒退", "back"), "backward"),
+    (("左转", "往左", "向左", "left"), "left"),
+    (("右转", "往右", "向右", "right"), "right"),
+    (("停下", "停车", "别动", "停止", "停", "stop"), "stop"),
+]
+
+
+def detect_intent(text: str) -> str:
+    low = text.lower()
+    for keys, action in CHAT_INTENTS:
+        for k in keys:
+            if k in low:
+                return action
+    return ""
+
+
+@app.get("/api/speed")
+async def get_speed():
+    return {"ok": True, "speed": CONTROL_SPEED, "max_safe": SPEED_MAX_SAFE}
+
+
+@app.post("/api/speed")
+async def set_speed(body: SpeedIn):
+    global CONTROL_SPEED
+    CONTROL_SPEED = max(0, min(100, int(body.speed)))
+    if CONTROL_SPEED > SPEED_MAX_SAFE:
+        log.warning("输出比例设为 %d%% —— 超过 %d%% 时电机电流过大，板子可能掉电复位",
+                    CONTROL_SPEED, SPEED_MAX_SAFE)
+    else:
+        log.info("输出比例设为 %d%%", CONTROL_SPEED)
+    return {"ok": True, "speed": CONTROL_SPEED, "max_safe": SPEED_MAX_SAFE}
+
+
+@app.get("/api/record")
+async def record_info():
+    with REC.lock:
+        return {
+            "ok": True,
+            "recording": REC.recording,
+            "playing": REC.playing,
+            "count": len(REC.events),
+            "duration": round(time.time() - REC.t0, 1) if REC.t0 else 0.0,
+            "events": list(REC.events),
+        }
+
+
+@app.post("/api/record/start")
+async def record_start():
+    with REC.lock:
+        REC.recording = True
+        REC.events = []
+        REC.t0 = time.time()
+    log.info("开始录制动作序列（从现在起，你的每次遥控都会记下来）")
+    return {"ok": True}
+
+
+@app.post("/api/record/stop")
+async def record_stop():
+    with REC.lock:
+        REC.recording = False
+        count = len(REC.events)
+        dur = round(time.time() - REC.t0, 1) if REC.t0 else 0.0
+    log.info("录制结束：%d 条动作 / %.1f 秒", count, dur)
+    return {"ok": True, "count": count, "duration": dur}
+
+
+@app.post("/api/replay")
+async def replay_start():
+    with REC.lock:
+        if REC.recording:
+            return {"ok": False, "error": "正在录制中，先停止录制"}
+        if not REC.events:
+            return {"ok": False, "error": "还没有录到动作"}
+        if REC.playing:
+            return {"ok": False, "error": "已经在回放"}
+        events = list(REC.events)
+        REC.playing = True
+        REC.abort = False
+
+    log.info("开始回放 %d 条动作", len(events))
+
+    async def _run():
+        try:
+            start = time.time()
+            base = events[0]["t"]
+            for ev in events:
+                if REC.abort:
+                    break
+                delay = (ev["t"] - base) - (time.time() - start)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if REC.abort:
+                    break
+                await apply_control(ev["action"], ev.get("speed", CONTROL_SPEED), source="replay")
+            await apply_control("stop", 0, source="replay")
+        except Exception as e:
+            log.warning("回放出错：%s", e)
+        finally:
+            REC.playing = False
+            log.info("回放结束")
+
+    asyncio.create_task(_run())
+    return {"ok": True, "count": len(events)}
+
+
+@app.post("/api/replay/stop")
+async def replay_stop():
+    REC.abort = True
+    REC.playing = False
+    await apply_control("stop", 0, source="replay")
+    log.info("回放已中断")
+    return {"ok": True}
+
+
+@app.get("/api/export.csv")
+async def export_csv():
+    import csv
+    import io
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["time_iso", "ts", "mode", "voltage_v", "distance_cm", "status", "emotion",
+                "wifi_rssi_dbm", "memory_pct", "pwm_left", "pwm_right", "latency_ms",
+                "uptime_s", "drive", "warning"])
+    for f in HISTORY:
+        w.writerow([
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f["ts"])),
+            f"{f['ts']:.3f}", f["mode"], f["voltage"], f["distance"], f["status"],
+            f["emotion"], f["wifi_rssi"], f["memory_usage"], f["pwm_left"], f["pwm_right"],
+            f["latency"], f["uptime"], f["drive"], f["warning"],
+        ])
+    name = "dfy_telemetry_" + time.strftime("%Y%m%d_%H%M%S") + ".csv"
+
+    # 关键：无论浏览器把下载文件放哪，后端都在 D 盘存一份，便于直接用脚本分析
+    raw_dir = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_analysis", "raw"))
+    try:
+        os.makedirs(raw_dir, exist_ok=True)
+        disk_path = os.path.join(raw_dir, name)
+        with open(disk_path, "w", encoding="utf-8-sig", newline="") as fh:
+            fh.write(buf.getvalue())
+        log.info("CSV 已存到 D 盘：%s（%d 行）", disk_path, len(HISTORY))
+    except Exception as e:
+        log.warning("CSV 落盘失败（不影响下载）：%s", e)
+
+    return Response(
+        content="\ufeff" + buf.getvalue(),      # BOM：Excel 打开不乱码
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="%s"' % name},
+    )
+
+
+@app.get("/api/exports")
+async def list_exports():
+    """列出已经存到 D 盘的所有 CSV，给分析脚本挑文件用"""
+    raw_dir = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_analysis", "raw"))
+    rows = []
+    if os.path.isdir(raw_dir):
+        for n in sorted(os.listdir(raw_dir), reverse=True):
+            if n.endswith(".csv"):
+                p = os.path.join(raw_dir, n)
+                rows.append({"name": n, "path": p, "size": os.path.getsize(p),
+                             "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(p)))})
+    return {"ok": True, "dir": raw_dir, "count": len(rows), "files": rows[:30]}
+
+
+@app.post("/api/control")
+async def control(body: ControlIn):
+    action = (body.action or "").strip().lower()
+    if action not in ACTIONS:
+        log.warning("收到未知遥控指令：%r（已忽略）", action)
+        return JSONResponse(
+            {"ok": False, "error": "unknown action", "allowed": sorted(ACTIONS)},
+            status_code=400,
+        )
+
+    speed = CONTROL_SPEED
+    if isinstance(body.speed, int):
+        speed = max(0, min(100, body.speed))
+
+    mode, via, sent = await apply_control(action, speed)
+    return {"ok": True, "action": action, "cn": ACTIONS[action],
+            "mode": mode, "via": via, "serial_sent": sent}
+
+
+
+@app.post("/api/chat")
+async def chat(body: ChatIn):
+    text = (body.text or body.message or "").strip()
+    if not text:
+        return JSONResponse({"ok": False, "error": "empty text"}, status_code=400)
+    if len(text) > 300:
+        text = text[:300]
+
+    reply = pick_reply(text)
+    emotion = pick_emotion(text)
+    SIM.chat_reply(emotion, 6.0)
+
+    # 文字里含动作词 → 真的执行（"前进" 不再只是嘴上说说）
+    intent = detect_intent(text)
+    acted = ""
+    if intent:
+        mode, via, _sent = await apply_control(intent, CONTROL_SPEED, source="chat")
+        acted = intent
+        log.info("聊天触发动作：%s（%s）", ACTIONS[intent], mode)
+
+    now = round(time.time(), 3)
+    user_msg = {"role": "user", "text": text, "ts": now}
+    bot_msg = {"role": "assistant", "text": reply, "ts": round(time.time(), 3),
+               "emotion": emotion, "action": acted}
+    CHAT_HISTORY.append(user_msg)
+    CHAT_HISTORY.append(bot_msg)
+
+    log.info("用户：%s", text)
+    log.info("大肥鱼：%s", reply)
+
+    for m in (user_msg, bot_msg):
+        await HUB.broadcast(json.dumps({"type": "chat", **m}, ensure_ascii=False))
+
+    return {"ok": True, "reply": reply, "emotion": emotion, "action": acted}
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    await ws.accept()
+    HUB.clients.add(ws)
+    peer = ws.client.host if ws.client else "?"
+    log.info("前端已连接（%s），当前在线 %d 个", peer, len(HUB.clients))
+    try:
+        await ws.send_json({
+            "type": "hello",
+            "mode": LAST_FRAME.get("mode", "sim"),
+            "logs": LOG_BUFFER.tail(40),
+            "snapshot": LAST_FRAME,
+            "chat": list(CHAT_HISTORY),
+        })
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        log.info("前端断开（%s）", peer)
+    except Exception as e:
+        log.warning("WebSocket 异常：%s", e)
+    finally:
+        HUB.clients.discard(ws)
+        log.info("前端已移除，当前在线 %d 个", len(HUB.clients))
+
+
+if os.path.isdir(WEB_DIR):
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="大肥鱼 · 控制台 Console 1.0 后端")
+    ap.add_argument("--port", default=PORT_HINT, help="ESP32 串口号，默认 COM7")
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--http-port", type=int, default=8000)
+    args = ap.parse_args()
+    PORT_HINT = args.port
+
+    import uvicorn
+    uvicorn.run(app, host=args.host, port=args.http_port, log_level="info")

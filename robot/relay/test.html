@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>大肥鱼 · 机器人自测</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font-family: -apple-system, "Microsoft YaHei", sans-serif; margin: 0; padding: 16px; max-width: 640px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { font-size: 12px; opacity: .6; margin-bottom: 14px; }
+  textarea { width: 100%; box-sizing: border-box; font-size: 16px; padding: 10px; border-radius: 10px; border: 1px solid #bbb; min-height: 70px; resize: vertical; }
+  button { font-size: 16px; padding: 10px 18px; border-radius: 10px; border: 0; background: #2f6fed; color: #fff; margin-top: 10px; }
+  button:disabled { opacity: .5 }
+  button.rec { background: #d33 }
+  button.rec.on { background: #0a0; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .out { margin-top: 16px; padding: 12px; border-radius: 10px; border: 1px solid #ccc; min-height: 40px; white-space: pre-wrap; font-size: 15px; line-height: 1.6; }
+  .heard { font-size: 13px; opacity: .75; margin-top: 8px; }
+  .meta { font-size: 12px; opacity: .6; margin-top: 6px; }
+  audio { width: 100%; margin-top: 12px; }
+  .err { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>大肥鱼 · 机器人自测</h1>
+<div class="sub">打字 或 按住说话 → 她的回答 + 她的声音</div>
+
+<div class="row">
+  <button id="rec" class="rec">🎤 点一下开始录音</button>
+  <span id="recstate" class="meta"></span>
+</div>
+<div id="warn" class="err" style="font-size:13px;margin-top:8px" hidden></div>
+
+<textarea id="text" placeholder="也可以打字，比如：大肥鱼你在干嘛"></textarea>
+<div class="row">
+  <button id="send">发给她</button>
+  <span id="status" class="meta"></span>
+</div>
+
+<div id="out" class="out" hidden></div>
+<div id="heard" class="heard"></div>
+<div class="meta" id="meta"></div>
+<audio id="player" controls hidden></audio>
+
+<script>
+const $ = (id) => document.getElementById(id)
+const qs = new URLSearchParams(location.search)
+const token = qs.get('token') || ''
+const sample = qs.get('sample') || ''   // 留空 = 跟随当前生效音色（persona-scope 决定）
+const q = token ? '?token=' + encodeURIComponent(token) : ''
+let recorder = null
+let chunks = []
+
+fetch('/ping' + q).then(r => r.json()).then(d => {
+  $('status').textContent = d && d.ok ? '大脑在线' : '大脑不在线：' + JSON.stringify(d)
+}).catch(() => { $('status').textContent = '大脑不在线' })
+
+// 浏览器规定：非 HTTPS 的「远程地址」不给开麦克风，只有 localhost 例外
+function micBlocked() {
+  return !window.isSecureContext && location.hostname !== '127.0.0.1' && location.hostname !== 'localhost'
+}
+if (micBlocked()) {
+  $('warn').hidden = false
+  $('warn').textContent = '这个地址浏览器不允许开麦克风（不是 https）。想用话筒：在电脑浏览器打开 http://127.0.0.1:8765/ 再录；手机只能打字。'
+  $('rec').disabled = true
+  $('rec').textContent = '🎤 话筒不可用（需要 https 或本机）'
+}
+
+function show(title, data, t0) {
+  $('out').hidden = false
+  $('out').className = 'out'
+  $('out').textContent = data.reply || data.error || ''
+  $('heard').textContent = data.heard ? '我听到：' + data.heard : ''
+  const parts = []
+  if (t0) parts.push('总计 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's')
+  if (data.costMs) parts.push('想 ' + (data.costMs / 1000).toFixed(1) + 's')
+  if (data.ttsMs) parts.push('念 ' + (data.ttsMs / 1000).toFixed(1) + 's')
+  if (data.warn) parts.push(data.warn)
+  $('meta').textContent = parts.join(' · ')
+  $('player').hidden = true
+  if (data.voiceFile) {
+    const name = String(data.voiceFile).split(/[\\/]/).pop()
+    $('player').src = '/audio' + (q ? q + '&' : '?') + 'f=' + encodeURIComponent(name) + '&t=' + Date.now()
+    $('player').hidden = false
+    $('player').play().catch(() => {})
+  }
+}
+
+async function post(path, payload, t0) {
+  try {
+    const r = await fetch(path + q, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+    const d = await r.json()
+    if (!d.ok) throw new Error(d.error || '失败')
+    show(path, d, t0)
+  } catch (e) {
+    $('out').hidden = false
+    $('out').className = 'out err'
+    $('out').textContent = '出错：' + e.message
+    $('heard').textContent = ''
+  } finally {
+    $('status').textContent = ''
+  }
+}
+
+// ---- 垫场句：一开口先"嗯…"，别冷场 ----
+let fillerUrl = null
+async function primeFiller() {
+  try {
+    const r = await fetch('/filler' + q)
+    const d = await r.json()
+    if (d.ok) fillerUrl = '/audio' + (q ? q + '&' : '?') + 'f=' + encodeURIComponent(d.file)
+  } catch { /* ignore */ }
+}
+function playFiller() {
+  if (!fillerUrl) return
+  $('player').hidden = false
+  $('player').src = fillerUrl + '&t=' + Date.now()
+  $('player').play().catch(() => {})
+}
+primeFiller()
+setInterval(primeFiller, 60000)
+
+// ---- 打字 ----
+$('send').onclick = async () => {
+  const text = $('text').value.trim()
+  if (!text) return
+  $('send').disabled = true
+  $('status').textContent = '她在想……'
+  playFiller()
+  try { await post('/chat', { text, sample }, Date.now()) } finally { $('send').disabled = false }
+}
+
+// ---- 录音 ----
+const pickMime = () => {
+  const list = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
+  for (const m of list) if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m
+  return ''
+}
+
+$('rec').onclick = async () => {
+  if (recorder && recorder.state === 'recording') {
+    recorder.stop()
+    return
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    const mime = pickMime()
+    recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
+    chunks = []
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data) }
+    recorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop())
+      $('rec').classList.remove('on')
+      $('rec').textContent = '🎤 点一下开始录音'
+      const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' })
+      if (blob.size < 1000) { $('recstate').textContent = '太短了，再说长一点'; return }
+      $('recstate').textContent = '正在上传 ' + Math.round(blob.size / 1024) + 'KB…'
+      const b64 = await new Promise((res) => {
+        const fr = new FileReader()
+        fr.onload = () => res(String(fr.result))
+        fr.readAsDataURL(blob)
+      })
+      const t0 = Date.now()
+      $('status').textContent = '她在听……'
+      playFiller()
+      await post('/listen', { audio: b64, sample }, t0)
+      $('recstate').textContent = ''
+    }
+    recorder.start()
+    $('rec').classList.add('on')
+    $('rec').textContent = '⏹ 点一下结束（说话中…）'
+    $('recstate').textContent = '录音中，说完点这里'
+  } catch (e) {
+    $('recstate').textContent = '开不了麦克风：' + e.message
+  }
+}
+</script>
+</body>
+</html>

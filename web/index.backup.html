@@ -1,0 +1,3596 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>大肥鱼 · 控制台 Console 1.0</title>
+
+<!--
+  ==================================================================================
+  【小白必读 · 一：页面一片空白 / 数字不刷新怎么办？】
+
+  1) 先按 F12（笔记本可能是 Fn + F12），点顶部「Console / 控制台」标签。
+     2) 如果看到红字 "echarts is not defined" —— 说明画图库 CDN 没加载成功：
+         · 检查电脑能不能上网（这个页面要联网才能拿到 ECharts）
+         · 或者把下面那行 CDN 换一个源，例如：
+           <script src="https://unpkg.com/echarts@5/dist/echarts.min.js"></script>
+         · 换完保存，按 Ctrl + F5 强制刷新。
+     3) 如果是别的红字报错 —— 把红色那一行（第一行）原样抄下来去搜，或发给开发者。
+     4) 如果 Console 完全没红字，但页面数据都不动 —— 那不是前端的问题，
+        是后端没连上，请看下面第 3 条「怎么看后端」。
+
+  【本页只用三个外部依赖】：ECharts 5（画图）+ Three.js（可选的 3D 小车）+ 原生 WebSocket / fetch（浏览器自带），
+   其余全部写在这个文件里，不需要 npm、不需要打包、不需要装任何东西。
+   Three.js 加载失败时，3D 区域会自动降级成一句提示文字，绝不会让整页崩掉。
+
+  【控制台 1.0 新增了什么？】
+   · 右下角悬浮虚拟摇杆（遥控：前进 / 后退 / 左转 / 右转 / 停止）
+   · DIALOG 文字指令框（和车对话，消息走 WebSocket 推回来才上屏）
+   · 整页情绪光效（车开心就绿、生气就红，跟着 emotion 变）
+   · 障碍物紧急弹窗（distance < 20cm 自动弹出，红色抖动 + 摇杆锁定）
+   · MODEL 3D 车体（轮子转速跟着 motor_pwm 变，转向时车身倾斜）
+  ==================================================================================
+-->
+
+<!--
+  【小白必读 · 一·补充：摇杆 / 对话点了没反应怎么办？】
+
+  摇杆点了没反应：
+    1) F12 → Network（网络）→ 点「Fetch/XHR」筛选 → 按一下摇杆上的 ▲
+    2) 列表里会出现一条 control 请求，点开看：
+       · Status = 200 且 Response 里 "ok": true   → 指令已被后端受理，
+         车不动就是后端 / 串口那边的问题（去终端看有没有「串口 COMx 已连接」）。
+       · Status = 400                              → action 拼错了（只允许
+         forward / backward / left / right / stop），或者后端版本不是 控制台 1.0。
+       · Status = 404                              → 后端没有 /api/control 这个接口，升级后端。
+       · Status = 500                              → 后端内部报错，看后端终端里的红色日志。
+       · 红色 (failed) / 没有这条请求               → 后端没启动，或页面不是从 8000 端口打开的。
+    3) 每个指令后端只保持 3 秒就自动停，所以按住不动不等于一直走，
+       要持续走就得反复按（前端已做 150ms 节流，不会刷爆后端）。
+
+  对话发了没反应：
+    1) 同上，看 Network → Fetch/XHR → 有没有 chat 请求，Status 是不是 200。
+    2) 消息是「后端通过 WebSocket 推回来才上屏」的，所以还要看 WS → Messages
+       里有没有 {"type":"chat","role":"user",...} 的帧。没有就是后端没广播。
+  ==================================================================================
+-->
+
+<!-- ECharts 5.x：唯一的外部库（按技术要求使用 jsdelivr CDN） -->
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<!--
+  【CDN 备用源 · 可删】
+  jsdelivr 在国内经常访问不了，如果主 CDN 没加载成功（Console 报 echarts is not defined），
+  下面这段会自动依次尝试 unpkg / bootcdn / staticfile 三个备用源，加载到就自动初始化图表。
+  如果你的网络很稳、或者已经把 echarts.min.js 放到本地，这段可以整段删掉，不影响功能。
+-->
+<script>
+(function () {
+  if (typeof echarts !== 'undefined') return;
+  var sources = [
+    'https://unpkg.com/echarts@5/dist/echarts.min.js',
+    'https://cdn.bootcdn.net/ajax/libs/echarts/5.4.3/echarts.min.js',
+    'https://cdn.staticfile.net/echarts/5.4.3/echarts.min.js'
+  ];
+  var i = 0;
+  function next() {
+    if (i >= sources.length) return;          // 全部失败：主脚本会在 8 秒后显示提示
+    var s = document.createElement('script');
+    s.src = sources[i++];
+    s.onload = function () { if (typeof echarts === 'undefined') next(); };
+    s.onerror = function () { next(); };
+    document.head.appendChild(s);
+  }
+  next();
+})();
+</script>
+
+<!-- Three.js 0.160.0：只用来画右下角那台 3D 小车，加载失败不影响其它任何功能 -->
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<!--
+  【Three.js 备用源 · 可删】
+  和 ECharts 一样，jsdelivr 访问不了时自动换源。全部失败也没关系：
+  主脚本里的 init3D() 会检测 typeof THREE === 'undefined'，直接把 3D 区域换成一行提示文字。
+-->
+<script>
+(function () {
+  if (typeof THREE !== 'undefined') return;
+  var alt = [
+    'https://unpkg.com/three@0.160.0/build/three.min.js',
+    'https://cdn.bootcdn.net/ajax/libs/three.js/0.160.0/three.min.js'
+  ];
+  var i = 0;
+  function next() {
+    if (i >= alt.length) return;
+    var s = document.createElement('script');
+    s.src = alt[i++];
+    s.onload = function () { if (typeof THREE === 'undefined') next(); };
+    s.onerror = function () { next(); };
+    document.head.appendChild(s);
+  }
+  next();
+})();
+</script>
+
+<style>
+  /* ================= 设计变量（改颜色只改这里） ================= */
+  :root{
+    --bg:      #05060a;   /* 全黑底 */
+    --cy:      #00e5ff;   /* 霓虹青 主色 */
+    --pu:      #a855f7;   /* 紫     辅色 */
+    --ok:      #22ff88;   /* 成功绿 */
+    --warn:    #ffcc33;   /* 警告黄 */
+    --danger:  #ff2d55;   /* 危险红 */
+    --txt:     #d7e6f2;
+    --dim:     #6f8296;
+    --line:    rgba(0,229,255,.16);
+    --mono:    ui-monospace, Consolas, "SFMono-Regular", Menlo, monospace;
+    --font:    -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", Roboto, sans-serif;
+  }
+
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; padding:0; height:100%; }
+
+  body{
+    background:
+      radial-gradient(1200px 620px at 12% -12%, rgba(0,229,255,.10), transparent 62%),
+      radial-gradient(900px 520px at 96% -6%, rgba(168,85,247,.12), transparent 58%),
+      var(--bg);
+    color:var(--txt);
+    font-family:var(--font);
+    height:100vh;
+    display:flex;
+    flex-direction:column;
+    overflow:hidden;
+    -webkit-font-smoothing:antialiased;
+  }
+
+  /* 背景网格线（纯装饰，不接收鼠标事件） */
+  body::before{
+    content:"";
+    position:fixed; inset:0;
+    background-image:
+      linear-gradient(rgba(0,229,255,.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,229,255,.045) 1px, transparent 1px);
+    background-size:46px 46px;
+    pointer-events:none;
+    z-index:0;
+  }
+
+  /* ================= 全局情绪光效（由 body[data-emotion] 驱动） =================
+     JS 只改 <body data-emotion="happy">，颜色和呼吸动画全在 CSS 里，零成本。
+     注意：这一层是纯装饰，必须 pointer-events:none，否则会挡住摇杆和输入框。 */
+  body{ --glow:rgba(0,229,255,.34); }
+  body[data-emotion="happy"]     { --glow:rgba(34,255,136,.40); }
+  body[data-emotion="excited"]   { --glow:rgba(34,255,136,.46); }
+  body[data-emotion="angry"]     { --glow:rgba(255,45,85,.46); }
+  body[data-emotion="surprised"] { --glow:rgba(255,45,85,.42); }
+  body[data-emotion="thinking"]  { --glow:rgba(255,204,51,.42); }
+  body[data-emotion="sad"]       { --glow:rgba(124,140,255,.42); }
+  body[data-emotion="curious"]   { --glow:rgba(168,85,247,.40); }
+  body[data-emotion="neutral"],
+  body[data-emotion="sleepy"]    { --glow:rgba(0,229,255,.32); }
+
+  body::after{
+    content:"";
+    position:fixed;
+    inset:0;
+    z-index:40;                 /* 压在面板之上、摇杆(60)与弹窗(100)之下 */
+    pointer-events:none;        /* 绝对不能挡交互 */
+    box-shadow:
+      inset 0 0 0 1px var(--glow),
+      inset 0 0 120px var(--glow);
+    animation:globalBreathe 2.5s ease-in-out infinite;
+  }
+  @keyframes globalBreathe{
+    0%,100%{ opacity:.40; }
+    50%    { opacity:.95; }
+  }
+
+  /* ================= 顶部状态条 ================= */
+  .header{
+    flex:0 0 auto;
+    position:relative;
+    z-index:2;
+    display:flex;
+    align-items:center;
+    gap:16px;
+    padding:12px 20px 11px;
+    border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg, rgba(0,229,255,.05), transparent);
+  }
+  .brand{ display:flex; align-items:baseline; gap:10px; flex:0 0 auto; }
+  .brand h1{
+    margin:0;
+    font-size:16px;
+    font-weight:800;
+    letter-spacing:1.6px;
+    color:#eaf6ff;
+    text-shadow:0 0 18px rgba(0,229,255,.45);
+  }
+  .brand span{ font-size:10px; letter-spacing:2.4px; color:var(--dim); }
+
+  /* —— 连接指示灯：全页最醒目的部位 —— */
+  .conn{
+    flex:1 1 auto;
+    min-width:0;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap:10px;
+  }
+  .conn-dot{
+    width:14px; height:14px;
+    flex:0 0 14px;
+    border-radius:50%;
+    box-sizing:border-box;
+  }
+  .conn-text{
+    font-size:12px;
+    letter-spacing:.4px;
+    text-align:center;
+    line-height:1.35;
+    word-break:break-word;
+  }
+  /* 连接中：黄色转圈 */
+  .conn[data-state="connecting"] .conn-dot{
+    background:transparent;
+    border:2px solid rgba(255,204,51,.22);
+    border-top-color:var(--warn);
+    animation:spin .85s linear infinite;
+  }
+  .conn[data-state="connecting"] .conn-text{ color:var(--warn); }
+
+  /* 已连接：绿色 + 呼吸发光 */
+  .conn[data-state="connected"] .conn-dot{
+    background:var(--ok);
+    animation:breatheDot 1.8s ease-in-out infinite;
+  }
+  .conn[data-state="connected"] .conn-text{ color:var(--ok); }
+
+  /* 断开：红色快速闪烁 + 大字警告 */
+  .conn[data-state="disconnected"] .conn-dot{
+    background:var(--danger);
+    box-shadow:0 0 14px rgba(255,45,85,.95);
+    animation:flash .55s steps(2,end) infinite;
+  }
+  .conn[data-state="disconnected"] .conn-text{
+    color:var(--danger);
+    font-size:14px;
+    font-weight:800;
+    letter-spacing:.6px;
+    text-shadow:0 0 20px rgba(255,45,85,.65);
+  }
+
+  .hdr-time{
+    flex:0 0 auto;
+    font-family:var(--mono);
+    font-size:12px;
+    color:var(--dim);
+    letter-spacing:1px;
+  }
+
+  @keyframes spin{ to{ transform:rotate(360deg); } }
+  @keyframes breatheDot{
+    0%,100%{ box-shadow:0 0 6px rgba(34,255,136,.55); }
+    50%    { box-shadow:0 0 18px rgba(34,255,136,1); }
+  }
+  @keyframes flash{
+    0%  { opacity:1; }
+    50% { opacity:.12; }
+    100%{ opacity:1; }
+  }
+
+  /* ================= 三列网格布局（V2：底部多出 DIALOG 与 MODEL 一行） ================= */
+  .dash{
+    position:relative;
+    z-index:1;
+    flex:1 1 auto;
+    min-height:0;
+    display:grid;
+    grid-template-columns:repeat(3, minmax(0,1fr));
+    grid-template-rows:
+      minmax(200px,1.1fr)
+      minmax(190px,1.1fr)
+      minmax(198px,1.1fr)
+      minmax(150px,.85fr);
+    grid-template-areas:
+      "chart  chart  status"
+      "gauges counter status"
+      "chat   chat   drive"
+      "logs   logs   logs";
+    gap:12px;
+    padding:12px 16px 14px;
+    overflow:auto;
+  }
+  .area-chart  { grid-area:chart; }
+  .area-status { grid-area:status; }
+  .area-gauges { grid-area:gauges; }
+  .area-counter{ grid-area:counter; }
+  .area-chat   { grid-area:chat; }
+  .area-drive  { grid-area:drive; }
+  .area-logs   { grid-area:logs; }
+
+  /* ================= 面板通用：深色玻璃 + 霓虹描边 + 外发光 + 切角 ================= */
+  .panel{
+    position:relative;
+    display:flex;
+    flex-direction:column;
+    min-height:0;
+    min-width:0;
+    padding:12px 14px 12px;
+    border:1px solid rgba(0,229,255,.22);
+    border-radius:4px;
+    background:
+      linear-gradient(158deg, rgba(12,20,30,.94) 0%, rgba(7,11,18,.88) 52%, rgba(6,9,15,.94) 100%);
+    box-shadow:
+      0 0 22px rgba(0,229,255,.075),
+      0 0 0 1px rgba(0,0,0,.55) inset,
+      0 24px 60px -30px rgba(0,0,0,.9);
+    overflow:hidden;
+  }
+  /* 左上 / 右下 切角装饰 */
+  .panel::before,
+  .panel::after{
+    content:"";
+    position:absolute;
+    width:15px; height:15px;
+    pointer-events:none;
+    opacity:.75;
+  }
+  .panel::before{
+    top:-1px; left:-1px;
+    border-top:2px solid var(--cy);
+    border-left:2px solid var(--cy);
+  }
+  .panel::after{
+    bottom:-1px; right:-1px;
+    border-bottom:2px solid var(--cy);
+    border-right:2px solid var(--cy);
+  }
+
+  .panel-head{
+    flex:0 0 auto;
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:10px;
+    margin-bottom:8px;
+    min-height:16px;
+  }
+  .panel-title{
+    font-size:11px;
+    font-weight:700;
+    letter-spacing:1.8px;
+    text-transform:uppercase;
+    color:var(--cy);
+    white-space:nowrap;
+    text-shadow:0 0 12px rgba(0,229,255,.4);
+  }
+  .panel-title small{
+    font-size:11px;
+    font-weight:400;
+    letter-spacing:.5px;
+    text-transform:none;
+    color:var(--dim);
+    margin-left:6px;
+    text-shadow:none;
+  }
+
+  /* 图表容器：必须给 ECharts 一个确定高度，所以用 flex 撑满 */
+  .chart-box{
+    flex:1 1 auto;
+    width:100%;
+    min-height:0;
+    min-width:0;
+  }
+
+  /* —— 图表标题右侧的数值小胶囊 —— */
+  .chips{ display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+  .chip{
+    display:inline-flex;
+    align-items:center;
+    gap:5px;
+    padding:2px 8px;
+    border-radius:20px;
+    font-size:10px;
+    letter-spacing:.4px;
+    border:1px solid rgba(255,255,255,.1);
+    background:rgba(255,255,255,.03);
+    color:var(--dim);
+    white-space:nowrap;
+  }
+  .chip i{ width:6px; height:6px; border-radius:50%; display:inline-block; }
+  .chip b{ font-family:var(--mono); font-size:11px; font-weight:700; }
+  .chip.cy{ border-color:rgba(0,229,255,.3); }
+  .chip.cy i{ background:var(--cy); box-shadow:0 0 8px var(--cy); }
+  .chip.cy b{ color:var(--cy); }
+  .chip.pu{ border-color:rgba(168,85,247,.32); }
+  .chip.pu i{ background:var(--pu); box-shadow:0 0 8px var(--pu); }
+  .chip.pu b{ color:var(--pu); }
+
+  /* ================= 状态面板（情绪变色 + 呼吸） ================= */
+  .status-panel{
+    --emo:var(--cy);
+    border-color:rgba(0,229,255,.5);
+    background:
+      radial-gradient(120% 90% at 50% 0%, rgba(0,229,255,.10), transparent 65%),
+      linear-gradient(160deg, rgba(12,20,30,.95), rgba(6,9,15,.96));
+    animation:breathe 2s ease-in-out infinite;
+  }
+  @keyframes breathe{
+    0%,100%{
+      box-shadow:0 0 16px -6px var(--emo), 0 0 0 1px rgba(0,0,0,.55) inset;
+    }
+    50%{
+      box-shadow:0 0 46px -2px var(--emo), 0 0 90px -30px var(--emo), 0 0 0 1px rgba(0,0,0,.55) inset;
+    }
+  }
+  .status-panel::before{ border-color:var(--emo); }
+  .status-panel::after { border-color:var(--emo); }
+
+  .mode-badge{
+    flex:0 0 auto;
+    font-family:var(--mono);
+    font-size:10px;
+    font-weight:700;
+    letter-spacing:1px;
+    padding:3px 9px;
+    border-radius:3px;
+    border:1px solid currentColor;
+    white-space:nowrap;
+  }
+  .mode-badge[data-mode="serial"]{
+    color:var(--ok);
+    background:rgba(34,255,136,.10);
+    box-shadow:0 0 14px rgba(34,255,136,.28);
+  }
+  .mode-badge[data-mode="sim"]{
+    color:var(--warn);
+    background:rgba(255,204,51,.10);
+    box-shadow:0 0 14px rgba(255,204,51,.22);
+  }
+  /* [联调补丁 2] WiFi 无线模式：紫色 */
+  .mode-badge[data-mode="wifi"]{
+    color:var(--pu);
+    background:rgba(168,85,247,.12);
+    box-shadow:0 0 14px rgba(168,85,247,.30);
+  }
+
+  .status-core{
+    flex:1 1 auto;
+    min-height:0;
+    position:relative;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:center;
+    gap:8px;
+    text-align:center;
+    padding:4px 0 2px;
+  }
+  /* 状态面板背后的 HUD 装饰环，跟随情绪色，纯装饰不挡点击 */
+  .status-hud{
+    position:absolute;
+    inset:0;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    pointer-events:none;
+    z-index:0;
+  }
+  .status-hud .ring{
+    position:absolute;
+    border-radius:50%;
+    height:min(74%, 250px);
+    aspect-ratio:1 / 1;
+    border:1px dashed var(--emo);
+    opacity:.2;
+    animation:spinSlow 26s linear infinite;
+  }
+  .status-hud .ring-2{
+    height:min(96%, 330px);
+    border-style:solid;
+    border-width:1px;
+    opacity:.1;
+    animation:spinSlowRev 40s linear infinite;
+  }
+  .status-hud .ring-3{
+    height:min(52%, 175px);
+    border-style:solid;
+    border-width:1px;
+    border-color:var(--emo);
+    opacity:.14;
+    animation:pulseRing 3s ease-in-out infinite;
+  }
+  @keyframes spinSlow{ to{ transform:rotate(360deg); } }
+  @keyframes spinSlowRev{ to{ transform:rotate(-360deg); } }
+  @keyframes pulseRing{
+    0%,100%{ transform:scale(1); opacity:.10; }
+    50%    { transform:scale(1.06); opacity:.22; }
+  }
+  .status-value{ position:relative; z-index:1; }
+  .status-value{
+    font-family:var(--mono);
+    font-size:clamp(28px, 3.4vw, 48px);
+    font-weight:800;
+    letter-spacing:2px;
+    line-height:1.05;
+    color:var(--emo);
+    text-shadow:0 0 26px currentColor;
+    word-break:break-all;
+  }
+  .emotion-row{
+    display:flex;
+    align-items:center;
+    gap:8px;
+    font-family:var(--mono);
+    font-size:12px;
+    letter-spacing:1px;
+  }
+  .emo-dot{
+    width:8px; height:8px;
+    border-radius:50%;
+    background:var(--emo);
+    box-shadow:0 0 10px var(--emo);
+  }
+  #emotionValue{ color:var(--emo); text-transform:lowercase; }
+  .emo-cn{
+    font-family:var(--font);
+    font-size:11px;
+    letter-spacing:.5px;
+    color:var(--dim);
+  }
+  .status-meta{
+    flex:0 0 auto;
+    width:100%;
+    margin-top:8px;
+    padding-top:7px;
+    border-top:1px dashed rgba(255,255,255,.1);
+    display:flex;
+    justify-content:space-around;
+    gap:8px;
+    font-size:10px;
+    letter-spacing:1px;
+    color:var(--dim);
+  }
+  .status-meta .k{ display:block; opacity:.75; margin-bottom:2px; }
+  .status-meta .v{ font-family:var(--mono); font-size:12px; color:var(--txt); }
+
+  /* ================= 数字翻牌器 ================= */
+  .counter-list{
+    flex:1 1 auto;
+    min-height:0;
+    display:flex;
+    flex-direction:column;
+    justify-content:center;
+    gap:7px;
+  }
+  .counter-row{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:10px;
+    padding:4px 10px;
+    border-radius:3px;
+    border-left:2px solid rgba(0,229,255,.35);
+    background:linear-gradient(90deg, rgba(0,229,255,.07), rgba(0,229,255,0));
+  }
+  .counter-label{
+    font-size:10px;
+    letter-spacing:1.6px;
+    color:var(--dim);
+    white-space:nowrap;
+  }
+  .counter-label span{
+    display:block;
+    font-size:11px;
+    letter-spacing:.5px;
+    color:#9db0c2;
+    margin-top:2px;
+  }
+  .counter-value{
+    display:flex;
+    align-items:flex-end;
+    gap:4px;
+    font-family:var(--mono);
+    color:var(--cy);
+    text-shadow:0 0 16px rgba(0,229,255,.55);
+  }
+  .counter-value .unit{
+    font-size:12px;
+    color:var(--dim);
+    letter-spacing:1px;
+    padding-bottom:4px;
+  }
+  #latencyValue{ font-size:27px; }
+  #uptimeValue { font-size:21px; color:#eaf6ff; text-shadow:0 0 16px rgba(0,229,255,.35); }
+  #latencyValue.is-warn{ color:var(--warn); text-shadow:0 0 18px rgba(255,204,51,.65); }
+
+  /* —— 滚动数字：0-9 竖排，靠 transform 滑动 —— */
+  .rollers{
+    display:inline-flex;
+    align-items:flex-end;
+    line-height:1;
+    font-weight:800;
+    font-family:var(--mono);
+  }
+  .roller{
+    display:inline-block;
+    height:1.2em;
+    width:.62em;
+    overflow:hidden;
+    text-align:center;
+  }
+  .roller-col{
+    display:flex;
+    flex-direction:column;
+    transform:translateY(calc(var(--d,0) * -1.2em));
+    /* 300ms，比 0.5 秒一帧的数据节奏短，保证每帧都能"落定"，不会一直半格跳动 */
+    transition:transform .3s cubic-bezier(.2,.9,.2,1);
+    will-change:transform;
+  }
+  .roller-col span{
+    display:block;
+    height:1.2em;
+    line-height:1.2em;
+  }
+  .rollers .static{
+    display:inline-block;
+    height:1.2em;
+    line-height:1.2em;
+    opacity:.85;
+  }
+
+  /* —— 电机 PWM 横条 —— */
+  .pwm-block{
+    display:flex;
+    flex-direction:column;
+    gap:5px;
+    padding:5px 10px 6px;
+    border-radius:3px;
+    border-left:2px solid rgba(168,85,247,.45);
+    background:linear-gradient(90deg, rgba(168,85,247,.09), rgba(168,85,247,0));
+  }
+  .pwm-head{
+    display:flex;
+    justify-content:space-between;
+    font-size:10px;
+    letter-spacing:1.6px;
+    color:var(--dim);
+  }
+  .pwm-row{
+    display:flex;
+    align-items:center;
+    gap:8px;
+  }
+  .pwm-tag{
+    flex:0 0 34px;
+    font-size:10px;
+    letter-spacing:.4px;
+    color:#9db0c2;
+    white-space:nowrap;
+  }
+  .bar{
+    flex:1 1 auto;
+    height:7px;
+    border-radius:6px;
+    background:rgba(255,255,255,.07);
+    overflow:hidden;
+    box-shadow:inset 0 0 6px rgba(0,0,0,.7);
+  }
+  .bar i{
+    display:block;
+    height:100%;
+    width:0%;
+    border-radius:6px;
+    background:linear-gradient(90deg, #00e5ff, #a855f7);
+    box-shadow:0 0 12px rgba(0,229,255,.6);
+    transition:width .45s cubic-bezier(.2,.9,.2,1);
+  }
+  .pwm-val{
+    flex:0 0 46px;
+    text-align:right;
+    font-family:var(--mono);
+    font-size:14px;
+    font-weight:700;
+    color:var(--pu);
+    text-shadow:0 0 12px rgba(168,85,247,.6);
+    white-space:nowrap;
+  }
+  .pwm-val .rollers{ font-size:14px; }
+  .pwm-val em{
+    font-style:normal;
+    font-size:10px;
+    color:var(--dim);
+    margin-left:1px;
+  }
+
+  /* ================= 底部终端 ================= */
+  .log-panel{ padding-bottom:8px; }
+  .log-tools{ display:flex; align-items:center; gap:10px; }
+  .log-state{
+    font-family:var(--mono);
+    font-size:10px;
+    letter-spacing:.6px;
+    color:rgba(34,255,136,.75);
+  }
+  .log-state.paused{ color:var(--warn); }
+  .btn{
+    font-family:var(--font);
+    font-size:10px;
+    letter-spacing:1.2px;
+    color:var(--cy);
+    background:rgba(0,229,255,.08);
+    border:1px solid rgba(0,229,255,.45);
+    border-radius:3px;
+    padding:3px 10px;
+    cursor:pointer;
+    transition:background .18s ease, box-shadow .18s ease, color .18s ease;
+  }
+  .btn:hover{
+    background:rgba(0,229,255,.2);
+    box-shadow:0 0 14px rgba(0,229,255,.45);
+    color:#fff;
+  }
+  .btn:active{ transform:translateY(1px); }
+
+  .log-body{
+    flex:1 1 auto;
+    min-height:0;
+    overflow-y:auto;
+    overflow-x:hidden;
+    /* 右边留 176px 给右下角悬浮摇杆，保证日志文字不会被摇杆压住 */
+    padding:6px 176px 4px 8px;
+    border-radius:3px;
+    background:
+      radial-gradient(120% 100% at 50% 0%, rgba(0,229,255,.05), transparent 70%),
+      rgba(0,0,0,.55);
+    border:1px solid rgba(0,229,255,.1);
+    font-family:var(--mono);
+    font-size:11.5px;
+    line-height:1.72;
+    color:#b9ccdd;
+    scrollbar-width:thin;
+    scrollbar-color:rgba(0,229,255,.35) transparent;
+  }
+  .log-body::-webkit-scrollbar{ width:6px; }
+  .log-body::-webkit-scrollbar-thumb{
+    background:rgba(0,229,255,.3);
+    border-radius:6px;
+  }
+  .log-body::-webkit-scrollbar-thumb:hover{ background:rgba(0,229,255,.55); }
+
+  .log-line{
+    display:flex;
+    gap:8px;
+    align-items:flex-start;
+    padding:0 2px;
+    border-left:2px solid transparent;
+  }
+  .log-line:hover{ background:rgba(0,229,255,.05); }
+  .log-line .t{ flex:0 0 auto; color:#5d7186; }
+  .log-line .lv{
+    flex:0 0 62px;
+    font-weight:700;
+    letter-spacing:.5px;
+  }
+  .log-line .lv-INFO   { color:var(--ok); }
+  .log-line .lv-WARNING{ color:var(--warn); }
+  .log-line .lv-ERROR  { color:var(--danger); }
+  .log-line .lv-DEBUG  { color:#7b8ea3; }
+  .log-line .m{
+    flex:1 1 auto;
+    min-width:0;
+    white-space:pre-wrap;
+    word-break:break-word;
+    color:#c6d8e8;
+  }
+  .log-line.lv-ERROR  { border-left-color:rgba(255,45,85,.55); }
+  .log-line.lv-WARNING{ border-left-color:rgba(255,204,51,.45); }
+
+  /* 图表加载失败时的提示条 */
+  .chart-error{
+    position:absolute;
+    inset:0;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    text-align:center;
+    padding:16px;
+    font-family:var(--mono);
+    font-size:11px;
+    line-height:1.7;
+    color:var(--warn);
+    background:rgba(5,6,10,.9);
+    z-index:5;
+  }
+
+  /* ================= 对话面板（DIALOG / 文字指令） ================= */
+  .chat-panel{ padding-bottom:10px; }
+  .chat-state{
+    font-family:var(--mono);
+    font-size:10px;
+    letter-spacing:.8px;
+    color:rgba(34,255,136,.75);
+    white-space:nowrap;
+  }
+  .chat-state.is-busy{ color:var(--warn); }
+  .chat-state.is-error{ color:var(--danger); }
+
+  .chat-body{
+    flex:1 1 auto;
+    min-height:0;
+    height:140px;
+    overflow-y:auto;
+    overflow-x:hidden;
+    display:flex;
+    flex-direction:column;
+    gap:7px;
+    padding:8px 10px;
+    margin-bottom:8px;
+    border-radius:3px;
+    border:1px solid rgba(0,229,255,.10);
+    background:
+      radial-gradient(120% 100% at 50% 0%, rgba(0,229,255,.045), transparent 70%),
+      rgba(0,0,0,.45);
+    scrollbar-width:thin;
+    scrollbar-color:rgba(0,229,255,.35) transparent;
+  }
+  .chat-body::-webkit-scrollbar{ width:6px; }
+  .chat-body::-webkit-scrollbar-thumb{ background:rgba(0,229,255,.3); border-radius:6px; }
+  .chat-empty{
+    margin:auto;
+    font-family:var(--mono);
+    font-size:11px;
+    letter-spacing:.6px;
+    color:#4e6274;
+    text-align:center;
+    line-height:1.8;
+  }
+
+  .bubble{
+    max-width:74%;
+    display:flex;
+    flex-direction:column;
+    gap:3px;
+    animation:bubbleIn .26s ease-out;
+  }
+  @keyframes bubbleIn{
+    from{ opacity:0; transform:translateY(6px); }
+    to  { opacity:1; transform:none; }
+  }
+  .bubble.user{ align-self:flex-end; align-items:flex-end; }
+  .bubble.assistant{ align-self:flex-start; align-items:flex-start; }
+
+  .bubble-text{
+    padding:6px 11px;
+    border-radius:10px;
+    font-size:12.5px;
+    line-height:1.6;
+    border:1px solid;
+    white-space:pre-wrap;
+    word-break:break-word;
+  }
+  .bubble.user .bubble-text{
+    color:#ddf5ff;
+    border-color:rgba(0,229,255,.55);
+    background:linear-gradient(180deg, rgba(0,229,255,.16), rgba(0,229,255,.07));
+    border-bottom-right-radius:3px;
+    box-shadow:0 0 16px -6px rgba(0,229,255,.8);
+  }
+  .bubble.assistant .bubble-text{
+    color:#efe6ff;
+    border-color:rgba(168,85,247,.5);
+    background:linear-gradient(180deg, rgba(168,85,247,.16), rgba(168,85,247,.06));
+    border-bottom-left-radius:3px;
+    box-shadow:0 0 16px -6px rgba(168,85,247,.8);
+  }
+  .bubble-meta{
+    display:flex;
+    align-items:center;
+    gap:5px;
+    font-family:var(--mono);
+    font-size:9px;
+    letter-spacing:.6px;
+    color:var(--dim);
+  }
+  .bubble-meta i{
+    width:6px; height:6px;
+    border-radius:50%;
+    background:currentColor;
+    box-shadow:0 0 8px currentColor;
+    display:inline-block;
+  }
+
+  .chat-input-row{
+    flex:0 0 auto;
+    display:flex;
+    gap:8px;
+  }
+  .chat-input{
+    flex:1 1 auto;
+    min-width:0;
+    padding:7px 11px;
+    border-radius:3px;
+    border:1px solid rgba(0,229,255,.35);
+    background:rgba(0,229,255,.05);
+    color:var(--txt);
+    font-family:var(--font);
+    font-size:12.5px;
+    letter-spacing:.3px;
+    outline:none;
+    transition:border-color .18s ease, box-shadow .18s ease, background .18s ease;
+  }
+  .chat-input::placeholder{ color:#4e6274; }
+  .chat-input:focus{
+    border-color:var(--cy);
+    background:rgba(0,229,255,.09);
+    box-shadow:0 0 16px rgba(0,229,255,.35);
+  }
+  .chat-input:disabled{ opacity:.45; cursor:not-allowed; }
+  .btn-send{
+    flex:0 0 auto;
+    padding:7px 18px;
+    font-size:11px;
+    letter-spacing:2px;
+  }
+  .btn-send:disabled{ opacity:.45; cursor:not-allowed; }
+
+  /* ================= 3D 车体面板（MODEL） ================= */
+  .drive-panel{ padding-bottom:8px; }
+  .drive-badge{
+    flex:0 0 auto;
+    font-family:var(--mono);
+    font-size:10px;
+    font-weight:700;
+    letter-spacing:1.2px;
+    padding:2px 9px;
+    border-radius:3px;
+    border:1px solid rgba(0,229,255,.45);
+    background:rgba(0,229,255,.09);
+    color:var(--cy);
+    white-space:nowrap;
+  }
+  .drive-badge[data-drive="stop"]{
+    color:var(--dim);
+    border-color:rgba(255,255,255,.14);
+    background:rgba(255,255,255,.03);
+  }
+  .drive-badge[data-drive="forward"],
+  .drive-badge[data-drive="backward"],
+  .drive-badge[data-drive="left"],
+  .drive-badge[data-drive="right"]{
+    color:var(--ok);
+    border-color:rgba(34,255,136,.55);
+    background:rgba(34,255,136,.1);
+    box-shadow:0 0 14px rgba(34,255,136,.3);
+  }
+
+  .model-box{
+    position:relative;
+    flex:1 1 auto;
+    min-height:0;
+    min-width:0;
+    pointer-events:none;      /* 3D 区不抢鼠标，摇杆和面板都还能点 */
+    overflow:hidden;
+  }
+  .model-box canvas{ display:block; }
+  .model-hint{
+    position:absolute;
+    left:0;
+    bottom:0;
+    font-family:var(--mono);
+    font-size:9px;
+    letter-spacing:.8px;
+    color:var(--dim);
+  }
+  .model-fallback{
+    position:absolute;
+    inset:0;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    text-align:center;
+    padding:8px;
+    font-family:var(--mono);
+    font-size:10.5px;
+    line-height:1.8;
+    color:var(--warn);
+  }
+
+  /* ================= 悬浮虚拟摇杆（右下角） ================= */
+  .joystick{
+    position:fixed;
+    right:20px;
+    bottom:20px;
+    z-index:60;
+    width:152px;
+    height:152px;
+    display:grid;
+    grid-template-columns:1fr 1fr 1fr;
+    grid-template-rows:1fr 1fr 1fr;
+    gap:4px;
+    touch-action:none;          /* 手机上按下摇杆不触发页面滚动 */
+    user-select:none;
+    -webkit-user-select:none;
+    -webkit-tap-highlight-color:transparent;
+    transition:opacity .22s ease, filter .22s ease;
+  }
+  .joy-pad{
+    position:absolute;
+    inset:-8px;
+    border-radius:50%;
+    border:1px solid rgba(0,229,255,.22);
+    background:radial-gradient(circle at 50% 45%, rgba(0,229,255,.10), rgba(4,9,14,.72) 72%);
+    box-shadow:
+      0 0 26px rgba(0,229,255,.20),
+      inset 0 0 34px rgba(0,229,255,.07);
+    pointer-events:none;
+    z-index:0;
+  }
+  .jbtn{
+    position:relative;
+    z-index:1;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    border-radius:9px;
+    border:1px solid rgba(0,229,255,.42);
+    background:linear-gradient(180deg, rgba(0,229,255,.14), rgba(0,229,255,.04));
+    color:var(--cy);
+    font-family:var(--mono);
+    font-size:14px;
+    font-weight:700;
+    line-height:1;
+    cursor:pointer;
+    box-shadow:
+      0 0 12px rgba(0,229,255,.18),
+      inset 0 0 12px rgba(0,229,255,.08);
+    transition:transform .12s ease, box-shadow .12s ease, background .12s ease, color .12s ease;
+    touch-action:none;
+    outline:none;
+  }
+  .jbtn:hover{
+    background:linear-gradient(180deg, rgba(0,229,255,.24), rgba(0,229,255,.08));
+  }
+  .jbtn:active,
+  .jbtn.is-press{
+    transform:scale(1.09);
+    color:#fff;
+    background:linear-gradient(180deg, rgba(0,229,255,.46), rgba(0,229,255,.18));
+    box-shadow:
+      0 0 24px rgba(0,229,255,.8),
+      inset 0 0 18px rgba(0,229,255,.4);
+  }
+  .jbtn.stop{ font-size:9px; letter-spacing:1px; color:#9dd9e6; }
+  .jbtn.up   { grid-area:1 / 2 / 2 / 3; }
+  .jbtn.left { grid-area:2 / 1 / 3 / 2; }
+  .jbtn.stop { grid-area:2 / 2 / 3 / 3; }
+  .jbtn.right{ grid-area:2 / 3 / 3 / 4; }
+  .jbtn.down { grid-area:3 / 2 / 4 / 3; }
+
+  /* 摇杆上方的小提示，1.5 秒后淡出 */
+  .joy-toast{
+    position:absolute;
+    left:50%;
+    bottom:calc(100% + 14px);
+    transform:translateX(-50%) translateY(5px);
+    z-index:2;
+    padding:4px 11px;
+    border-radius:3px;
+    border:1px solid rgba(0,229,255,.45);
+    background:rgba(4,10,16,.94);
+    color:var(--cy);
+    font-family:var(--mono);
+    font-size:11px;
+    letter-spacing:.8px;
+    white-space:nowrap;
+    opacity:0;
+    pointer-events:none;
+    transition:opacity .22s ease, transform .22s ease;
+  }
+  .joy-toast.show{ opacity:1; transform:translateX(-50%) translateY(0); }
+  .joy-toast.err{ color:var(--danger); border-color:rgba(255,45,85,.65); }
+
+  /* 指令失败：整个摇杆闪一下红 */
+  .joystick.is-error .joy-pad{
+    border-color:rgba(255,45,85,.85);
+    box-shadow:0 0 30px rgba(255,45,85,.6), inset 0 0 34px rgba(255,45,85,.2);
+  }
+  .joystick.is-error .jbtn{
+    border-color:rgba(255,45,85,.75);
+    color:#ffd9e0;
+    animation:joyErr .42s ease-in-out 1;
+  }
+  .joystick.is-error .jbtn.stop{ color:#ffd9e0; }
+  @keyframes joyErr{
+    0%,100%{ transform:translateX(0); }
+    25%    { transform:translateX(-3px); }
+    75%    { transform:translateX(3px); }
+  }
+
+  /* 紧急告警时锁定摇杆 */
+  body.warn-lock .joystick{
+    opacity:.38;
+    filter:grayscale(.55);
+    pointer-events:none;
+  }
+
+  /* ================= 紧急告警弹窗 ================= */
+  .warn-modal{
+    position:fixed;
+    inset:0;
+    z-index:100;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    padding:20px;
+  }
+  .warn-modal[hidden]{ display:none; }
+
+  .warn-mask{
+    position:absolute;
+    inset:0;
+    background:rgba(26,0,7,.58);
+    backdrop-filter:blur(2px);
+    -webkit-backdrop-filter:blur(2px);
+  }
+  .warn-box{
+    position:relative;
+    width:min(460px, 92vw);
+    padding:26px 26px 22px;
+    text-align:center;
+    border:2px solid var(--danger);
+    border-radius:6px;
+    background:
+      radial-gradient(120% 100% at 50% 0%, rgba(255,45,85,.18), transparent 62%),
+      linear-gradient(180deg, rgba(34,4,11,.97), rgba(9,2,5,.98));
+    box-shadow:
+      0 0 60px rgba(255,45,85,.55),
+      0 0 120px -40px rgba(255,45,85,.9),
+      inset 0 0 46px rgba(255,45,85,.16);
+    animation:warnPop .26s ease-out, warnShake .55s ease-in-out .26s 1;
+  }
+  @keyframes warnPop{
+    from{ opacity:0; transform:scale(.9); }
+    60% { opacity:1; transform:scale(1.02); }
+    to  { opacity:1; transform:scale(1); }
+  }
+  @keyframes warnShake{
+    0%,100%{ transform:translateX(0) rotate(0); }
+    18%    { transform:translateX(-9px) rotate(-.6deg); }
+    38%    { transform:translateX(8px) rotate(.6deg); }
+    58%    { transform:translateX(-6px) rotate(-.4deg); }
+    78%    { transform:translateX(4px) rotate(.2deg); }
+  }
+  .warn-icon{
+    font-size:34px;
+    line-height:1;
+    color:var(--danger);
+    text-shadow:0 0 26px rgba(255,45,85,.95);
+    animation:warnIcon 1s ease-in-out infinite;
+  }
+  @keyframes warnIcon{
+    0%,100%{ opacity:1; transform:scale(1); }
+    50%    { opacity:.55; transform:scale(.92); }
+  }
+  .warn-title{
+    margin-top:6px;
+    font-size:clamp(24px, 4.4vw, 38px);
+    font-weight:900;
+    letter-spacing:3px;
+    color:#fff;
+    text-shadow:0 0 24px rgba(255,45,85,.9), 0 0 60px rgba(255,45,85,.5);
+  }
+  .warn-text{
+    margin-top:10px;
+    font-family:var(--mono);
+    font-size:13px;
+    letter-spacing:1px;
+    color:#ffb3c2;
+    word-break:break-word;
+  }
+  .warn-actions{ margin-top:20px; display:flex; justify-content:center; gap:10px; }
+  .btn-danger{
+    color:#ffdbe2;
+    background:rgba(255,45,85,.16);
+    border-color:rgba(255,45,85,.7);
+    padding:8px 26px;
+    font-size:12px;
+    letter-spacing:2px;
+  }
+  .btn-danger:hover{
+    background:rgba(255,45,85,.32);
+    box-shadow:0 0 20px rgba(255,45,85,.6);
+    color:#fff;
+  }
+
+
+  /* ================= 手机 / 窄屏：自动单列竖排，摇杆缩小 ================= */
+  @media (max-width:900px){
+    body{
+      height:auto;
+      min-height:100vh;
+      overflow:auto;
+      /* 给固定在右下角的摇杆留出底部空间，滚到最底时不会压住日志 */
+      padding-bottom:132px;
+    }
+    .header{ flex-wrap:wrap; gap:8px; padding:10px 12px; }
+    .brand h1{ font-size:14px; }
+    .conn{ order:3; flex-basis:100%; justify-content:flex-start; }
+    .hdr-time{ margin-left:auto; }
+    .dash{
+      grid-template-columns:1fr;
+      grid-template-rows:none;
+      grid-auto-rows:auto;
+      grid-template-areas:
+        "status"
+        "chart"
+        "gauges"
+        "counter"
+        "drive"
+        "chat"
+        "logs";
+      gap:10px;
+      padding:10px;
+      overflow:visible;
+    }
+    .area-chart{ min-height:272px; }
+    .area-gauges{ min-height:200px; }
+    .area-counter{ min-height:192px; }
+    .area-status{ min-height:186px; }
+    .area-chat{ min-height:250px; }
+    .area-drive{ min-height:190px; }
+    .area-logs{ height:330px; }
+    .status-value{ font-size:32px; }
+    .chip{ font-size:9px; }
+    .log-line .lv{ flex-basis:54px; }
+    /* 手机上摇杆缩到 120px，仍然固定在右下角 */
+    .joystick{ width:120px; height:120px; right:12px; bottom:12px; }
+    .jbtn{ font-size:11px; border-radius:7px; }
+    .jbtn.stop{ font-size:8px; letter-spacing:.5px; }
+    .joy-toast{ font-size:10px; bottom:calc(100% + 10px); }
+    .log-body{ padding-right:128px; }
+    .bubble{ max-width:88%; }
+    .warn-box{ padding:22px 18px 18px; }
+  }
+
+  /* ===== [联调补丁] 桌面端给右下角悬浮摇杆让出空位，避免压住 MODEL / TERMINAL 面板 =====
+     若前端重新生成，搜索「联调补丁」可定位；重新加回这一段即可。 */
+  @media (min-width: 1000px) { .dash { padding-right: 236px; } }
+</style>
+</head>
+
+<body>
+<!--
+  ==================================================================================
+  【小白必读 · 二：这个页面由哪几块组成？】
+
+   ① 顶部    —— 连接指示灯（绿=通了 / 黄=正在连 / 红=后端没开）
+   ② TELEMETRY —— 多轴折线图：左轴电压(V) 右轴距离(cm)，滚动 30 秒
+   ③ GAUGES  —— 双仪表盘：内存占用 %、Wi-Fi 信号 dBm
+   ④ COUNTERS —— 数字翻牌：延迟 ms、运行时长、左右电机 PWM
+   ⑤ STATUS  —— 运行状态 + 情绪，边框光晕随情绪变色
+   ⑥ DIALOG  —— 文字指令 / 对话气泡，回车或点「发送」都能发
+   ⑦ MODEL   —— 3D 小车（Three.js，加载失败会自动降级成一行提示）
+   ⑧ TERMINAL —— 底部日志终端（像 Linux 的 tail -f），右上角「清屏」
+   ⑨ 右下角  —— 悬浮虚拟摇杆（按住走、松手停），指令失败会闪红
+
+   想改端口？不用在这一大堆 HTML 里翻，直接去文件末尾的 <script> 里改
+   一行：const WS_PORT = 8000;   改完保存、刷新即可。
+   想看数据有没有真的在流动？按 F12 → Network（网络）→ 选 WS → 刷新页面 →
+   点开那条 ws 连接 → 看 Messages 面板是不是每 0.5 秒多一条。
+  ==================================================================================
+-->
+
+<header class="header">
+  <div class="brand">
+    <h1>大肥鱼 · 控制台</h1>
+    <span>CONSOLE 1.0</span>
+  </div>
+
+  <!-- 连接指示灯：id="connBox" 上的 data-state 决定颜色（connecting / connected / disconnected） -->
+  <div class="conn" id="connBox" data-state="connecting">
+    <span class="conn-dot"></span>
+    <span class="conn-text" id="connText">正在连接 WebSocket…</span>
+  </div>
+
+  <div class="hdr-time" id="hdrTime">--:--:--</div>
+</header>
+
+<main class="dash">
+
+  <!-- ① 多轴折线图 -->
+  <section class="panel area-chart">
+    <div class="panel-head">
+      <div class="panel-title">TELEMETRY<small>/ 实时曲线</small></div>
+      <div class="chips">
+        <span class="chip cy"><i></i>电压 <b id="voltChip">--</b> V</span>
+        <span class="chip pu"><i></i>距离 <b id="distChip">--</b> cm</span>
+      </div>
+    </div>
+    <div class="chart-box" id="teleChart"></div>
+  </section>
+
+  <!-- ② 双仪表盘 -->
+  <section class="panel area-gauges">
+    <div class="panel-head">
+      <div class="panel-title">GAUGES<small>/ 内存 · 信号</small></div>
+    </div>
+    <div style="flex:1 1 auto; min-height:0; display:flex; gap:6px;">
+      <div class="chart-box" id="memGauge"></div>
+      <div class="chart-box" id="rssiGauge"></div>
+    </div>
+  </section>
+
+  <!-- ③ 数字翻牌器 -->
+  <section class="panel area-counter">
+    <div class="panel-head">
+      <div class="panel-title">COUNTERS<small>/ 数字指标</small></div>
+    </div>
+    <div class="counter-list">
+
+      <div class="counter-row">
+        <div class="counter-label">LATENCY<span>响应延迟</span></div>
+        <div class="counter-value" id="latencyValue">
+          <span class="rollers" id="latencyRoll"><span class="static">0</span></span>
+          <span class="unit">ms</span>
+        </div>
+      </div>
+
+      <div class="counter-row">
+        <div class="counter-label">UPTIME<span>运行时长</span></div>
+        <div class="counter-value" id="uptimeValue">
+          <span class="rollers" id="uptimeRoll"><span class="static">0时00分00秒</span></span>
+        </div>
+      </div>
+
+      <div class="pwm-block">
+        <div class="pwm-head"><span>MOTOR PWM</span><span>左右轮输出</span></div>
+        <div class="pwm-row">
+          <span class="pwm-tag">左 L</span>
+          <div class="bar"><i id="pwmBarL"></i></div>
+          <span class="pwm-val"><span class="rollers" id="pwmRollL"><span class="static">0</span></span><em>%</em></span>
+        </div>
+        <div class="pwm-row">
+          <span class="pwm-tag">右 R</span>
+          <div class="bar"><i id="pwmBarR"></i></div>
+          <span class="pwm-val"><span class="rollers" id="pwmRollR"><span class="static">0</span></span><em>%</em></span>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ④ 发光状态面板 -->
+  <section class="panel status-panel area-status" id="statusPanel">
+    <div class="panel-head">
+      <div class="panel-title">STATE<small>/ 运行状态</small></div>
+      <span class="mode-badge" id="modeBadge" data-mode="sim">模拟数据</span>
+    </div>
+    <div class="status-core">
+      <div class="status-hud" aria-hidden="true">
+        <span class="ring"></span>
+        <span class="ring ring-2"></span>
+        <span class="ring ring-3"></span>
+      </div>
+      <div class="status-value" id="statusValue">Standby</div>
+      <div class="emotion-row">
+        <span class="emo-dot"></span>
+        <span id="emotionValue">neutral</span>
+        <span class="emo-cn" id="emoCn">平静</span>
+      </div>
+    </div>
+    <div class="status-meta">
+      <div><span class="k">CLIENTS</span><span class="v" id="clientsValue">0</span></div>
+      <div><span class="k">LAST</span><span class="v" id="lastValue">--:--:--</span></div>
+    </div>
+  </section>
+
+  <!-- ⑥ 文字指令 / 对话（消息等 WebSocket 推回来才上屏，不在本地回显，避免重复） -->
+  <section class="panel area-chat chat-panel">
+    <div class="panel-head">
+      <div class="panel-title">DIALOG<small>/ 文字指令</small></div>
+      <span class="chat-state" id="chatState">就绪</span>
+    </div>
+    <div class="chat-body" id="chatBody">
+      <div class="chat-empty" id="chatEmpty">还没有对话<br>试着对它说一句「你好」</div>
+    </div>
+    <form class="chat-input-row" id="chatForm" autocomplete="off">
+      <input class="chat-input" id="chatInput" type="text" maxlength="200"
+             placeholder="输入指令试试：前进 / 后退 / 左转 / 右转 / 停" aria-label="输入文字指令" />
+      <button class="btn btn-send" id="chatSend" type="submit">发送</button>
+    </form>
+  </section>
+
+  <!-- ⑦ 3D 车体：Three.js 画一台极简小车，加载失败自动降级成提示文字 -->
+  <section class="panel area-drive drive-panel">
+    <div class="panel-head">
+      <div class="panel-title">MODEL<small>/ 车体姿态</small></div>
+      <span class="drive-badge" id="driveBadge" data-drive="stop">停止</span>
+    </div>
+    <div class="model-box" id="modelBox" aria-hidden="true">
+      <div class="model-hint" id="modelHint">DRIVE stop · PWM 0 / 0</div>
+    </div>
+  </section>
+
+  <!-- ⑧ 底部日志终端 -->
+  <section class="panel area-logs log-panel">
+    <div class="panel-head">
+      <div class="panel-title">TERMINAL<small>/ 数据日志</small></div>
+      <div class="log-tools">
+        <span class="log-state" id="logState">自动滚动</span>
+        <button class="btn" id="clearBtn" type="button">清屏</button>
+      </div>
+    </div>
+    <div class="log-body" id="logBody" role="log" aria-live="polite"></div>
+  </section>
+
+</main>
+
+<!-- ⑨ 悬浮虚拟摇杆：position:fixed 固定右下角，手机上也不挡主要内容 -->
+<div class="joystick" id="joystick" aria-label="遥控摇杆">
+  <span class="joy-pad" aria-hidden="true"></span>
+  <button class="jbtn up"    type="button" data-action="forward"  aria-label="前进">▲</button>
+  <button class="jbtn left"  type="button" data-action="left"     aria-label="左转">◀</button>
+  <button class="jbtn stop"  type="button" data-action="stop"     aria-label="停止">STOP</button>
+  <button class="jbtn right" type="button" data-action="right"    aria-label="右转">▶</button>
+  <button class="jbtn down"  type="button" data-action="backward" aria-label="后退">▼</button>
+  <div class="joy-toast" id="joyToast" role="status"></div>
+</div>
+
+<!-- 紧急告警弹窗：warning 不为 null 时弹出，点「我知道了」可关，warning 还在的话 5 秒后允许再弹 -->
+<div class="warn-modal" id="warnModal" hidden>
+  <div class="warn-mask" id="warnMask"></div>
+  <div class="warn-box" role="alertdialog" aria-modal="true" aria-labelledby="warnTitle">
+    <div class="warn-icon">⚠</div>
+    <div class="warn-title" id="warnTitle">障碍物过近</div>
+    <div class="warn-text" id="warnText">距离 -- cm</div>
+    <div class="warn-actions">
+      <button class="btn btn-danger" id="warnOk" type="button">我知道了</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/*
+  ==================================================================================
+  【小白必读 · 三：WebSocket 连不上，按这个顺序查（90% 的问题都在这里）】
+
+  A. 怎么看连接成没成？
+     F12 → Network（网络）→ 上方筛选点「WS」→ 刷新页面（Ctrl+F5）→
+     列表里会出现一条 ws 连接。点它 → 右侧「Messages / 消息」标签：
+       · 能看到每 0.5 秒滚进来一条 JSON  = 后端和前端都正常，数据是活的；
+       · Messages 一直空 / 状态是 (pending) = 连上了但后端没推数据；
+       · 列表里干脆没有 ws 这条        = 连接根本没建立（后端没启动 / 端口不对）。
+
+  B. 连不上的标准排查三步：
+     第 1 步：先在浏览器地址栏直接打开  http://127.0.0.1:8000/api/health
+              · 看到一段 JSON  → 后端活着，问题在 WS 路径或端口被占用；
+              · 页面打不开/转圈 → 后端没启动，回去运行：  python monitor_server.py
+     第 2 步：看后端的那个黑色终端窗口，正常应该先打印
+              「端口 8000 正在监听」，真机模式还会打印「串口 COMx 已连接」。
+              如果它报错退出，前端怎么刷新都连不上。
+     第 3 步：确认端口没被别的程序占用（Windows 可以命令行执行 netstat -ano | findstr 8000），
+              如果后端换成了 8001，就把下面 WS_PORT 改成 8001。
+
+  C. 页面顶部那条红色大字「后端未连接，请检查 8000 端口是否启动」= 前端是好的，后端没起来。
+     前端每 2 秒会自动重连一次，你把后端启动起来，不用刷新页面，几秒内自己就变绿了。
+
+  D. 怎么判断数据是真是假？
+     看「STATE / 运行状态」面板右上角的小徽章：
+       · 绿色「串口真机」= 真实传感器数据（后端 mode=serial）
+       · 黄色「模拟数据」= 后端在生成假数据（后端 mode=sim）
+
+  E. 改端口：只改下面这一行常量，其它地方都不要动。
+        const WS_PORT = 8000;
+
+  F. 用手机看：手机和电脑连同一个 Wi-Fi，用电脑的局域网 IP 打开
+     http://192.168.x.x:8000/ 即可，前端会自动用 location.hostname 拼出 WS 地址。
+
+  G. 摇杆点了没反应怎么办？（控制台 1.0 新增，问得最多的一条）
+     F12 → Network（网络）→ 点「Fetch/XHR」→ 按一下摇杆的 ▲ →
+     列表里会出现一条 control 请求，点开看它的 Status 和 Response：
+       · 200 且 Response 里 "ok": true   → 指令后端已受理，问题在后端/串口那边；
+       · 400                              → action 拼错了（只认 forward/backward/left/right/stop）；
+       · 404                              → 后端还没有 /api/control，说明后端没升级到 控制台 1.0；
+       · 500                              → 后端内部报错，去看后端终端的红色日志；
+       · 红色 failed / 压根没有这条请求     → 后端没启动，或页面不是从 8000 端口打开的。
+     另外：后端每条指令只保持 3 秒，之后自动停，所以「按一下」只会走 3 秒，这是正常的。
+
+  H. 3D 小车不见了？
+     Three.js 没加载成功（Console 里如果有 three is not defined 之类）。
+     页面会自动把 3D 区域换成一行黄色提示文字，其它功能完全不受影响；
+     想要 3D 就把网络弄通，或把 three.min.js 放到本地再改 src。
+  ==================================================================================
+*/
+(function () {
+  'use strict';
+
+  /* ===================== 0. 全局配置（要改就改这里） ===================== */
+  const WS_PORT          = 8000;                                        // ← 后端端口，只改这一处
+  const WS_HOST          = (location.hostname && location.hostname.length)
+                             ? location.hostname : '127.0.0.1';         // 本机=127.0.0.1；手机访问时=电脑局域网 IP
+  const WS_URL           = 'ws://' + WS_HOST + ':' + WS_PORT + '/ws';   // 完整 WebSocket 地址
+  const MAX_POINTS       = 60;      // 曲线保留点数：60 点 × 0.5s = 30 秒
+  const MAX_LOG_LINES    = 200;     // 终端最多保留 200 行
+  const DATA_TIMEOUT     = 5000;    // 5 秒没收到数据 = 判定断开
+  const RECONNECT_DELAY  = 2000;    // 断开后 2 秒重连一次
+  const POINT_INTERVAL   = 0.5;     // 后端每帧间隔（秒），用于 X 轴换算
+
+  /* —— 控制台 1.0 新增接口与交互参数（全部用相对路径，手机访问也不会跨域） —— */
+  const CONTROL_URL      = '/api/control';   // 遥控：POST {action}
+  const CHAT_URL         = '/api/chat';      // 对话：POST {text}
+  const JOY_THROTTLE     = 150;              // 摇杆节流：150ms 内同一动作不重复发
+  const WARN_REOPEN_MS   = 5000;             // 手动关掉告警后，warning 还在则 5 秒后允许再弹
+  const TOAST_MS         = 1500;             // 摇杆提示停留时间
+  const MAX_CHAT_BUBBLES = 40;               // 气泡区最多保留多少条（防止 DOM 无限增长）
+  const THREE_WAIT_MS    = 9000;             // 等 Three.js 加载的最长时间
+
+  /* —— V2.1 3D 车体物理参数（2WD：两个后驱大轮 + 一个前置万向轮）——
+     全部在渲染循环里用 lerp / 弹簧阻尼算出来，没有 Tween.js、没有 GSAP。 */
+  const WHEEL_MAX_SPIN   = 17;               // PWM=100 时驱动轮的角速度 rad/s
+  const YAW_GAIN         = 0.95;             // 差速偏航增益：左右 PWM 差 100% 时的偏航角速度
+  const YAW_RESTORE      = 1.35;             // 偏航回正速度（差速消失后车身慢慢摆正）
+  const PITCH_STIFF      = 58;               // 俯仰弹簧刚度（越大回弹越快）
+  const PITCH_DAMP       = 9.5;              // 俯仰阻尼（越小晃得越久）
+
+  /* 遥控动作 → 中文（后端返回里也带 cn，这里作为兜底） */
+  const ACTION_CN = {
+    forward:  '前进',
+    backward: '后退',
+    left:     '左转',
+    right:    '右转',
+    stop:     '停止'
+  };
+
+  const MONO = 'ui-monospace, Consolas, monospace';
+  const C = {
+    cy:     '#00e5ff',
+    pu:     '#a855f7',
+    ok:     '#22ff88',
+    warn:   '#ffcc33',
+    danger: '#ff2d55',
+    dim:    '#6f8296',
+    txt:    '#d7e6f2',
+    grid:   'rgba(120,170,210,.10)',
+    axis:   'rgba(150,180,205,.55)'
+  };
+
+  /* 情绪 → 颜色 / 中文名 */
+  const EMOTION = {
+    happy:     { color:'#22ff88', cn:'开心' },
+    excited:   { color:'#22ff88', cn:'兴奋' },
+    thinking:  { color:'#ffcc33', cn:'思考中' },
+    angry:     { color:'#ff2d55', cn:'生气' },
+    surprised: { color:'#ff2d55', cn:'惊讶' },
+    sad:       { color:'#7c8bff', cn:'低落' },
+    neutral:   { color:'#b9c6d4', cn:'平静' },
+    sleepy:    { color:'#b9c6d4', cn:'困倦' },
+    curious:   { color:'#a855f7', cn:'好奇' }
+  };
+
+  /* ===================== 1. DOM 引用 ===================== */
+  const $ = function (id) { return document.getElementById(id); };
+
+  const connBox     = $('connBox');
+  const connText    = $('connText');
+  const hdrTime     = $('hdrTime');
+  const voltChip    = $('voltChip');
+  const distChip    = $('distChip');
+  const statusPanel = $('statusPanel');
+  const statusValue = $('statusValue');
+  const emotionValue= $('emotionValue');
+  const emoCn       = $('emoCn');
+  const modeBadge   = $('modeBadge');
+  const clientsValue= $('clientsValue');
+  const lastValue   = $('lastValue');
+  const latencyValue= $('latencyValue');
+  const latencyRoll = $('latencyRoll');
+  const uptimeRoll  = $('uptimeRoll');
+  const pwmRollL    = $('pwmRollL');
+  const pwmRollR    = $('pwmRollR');
+  const pwmBarL     = $('pwmBarL');
+  const pwmBarR     = $('pwmBarR');
+  const logBody     = $('logBody');
+  const logState    = $('logState');
+  const clearBtn    = $('clearBtn');
+
+  /* —— 控制台 1.0 新增 DOM —— */
+  const chatBody    = $('chatBody');
+  const chatEmpty   = $('chatEmpty');
+  const chatForm    = $('chatForm');
+  const chatInput   = $('chatInput');
+  const chatSend    = $('chatSend');
+  const chatState   = $('chatState');
+  const modelBox    = $('modelBox');
+  const modelHint   = $('modelHint');
+  const driveBadge  = $('driveBadge');
+  const joystick    = $('joystick');
+  const joyToast    = $('joyToast');
+  const warnModal   = $('warnModal');
+  const warnMask    = $('warnMask');
+  const warnTitle   = $('warnTitle');
+  const warnText    = $('warnText');
+  const warnOk      = $('warnOk');
+
+  /* ===================== 2. 运行时状态 ===================== */
+  const state = {
+    conn: 'connecting',   // connecting | connected | disconnected
+    socket: null,
+    retryTimer: null,
+    lastFrameAt: 0,
+    everConnected: false,
+    autoScroll: true,
+    seenLogIds: new Set(),
+    volt: [],
+    dist: [],
+
+    /* —— 控制台 1.0 —— */
+    drive: 'stop',            // 当前动作
+    pwm: [0, 0],              // 左右电机 PWM，给 3D 轮子用
+    status: '',               // 当前状态大字（Standby/Run/... ），3D 呼吸感用
+    emotion: 'neutral',       // 当前情绪，3D 呼吸感用
+    warning: null,            // 后端 warning 字段（正常为 null）
+    warnOpen: false,          // 弹窗是否正在显示
+    warnSuppressUntil: 0,     // 手动关闭后的静默截止时间
+    lastControlAt: 0,         // 上一次发指令的时间戳（节流用）
+    pressAction: null,        // 当前按住的摇杆动作
+    chatSending: false,
+    chatKeys: new Set(),      // 对话去重（重连后 hello 会重发历史）
+    chatTimer: null
+  };
+
+  let teleChart = null;
+  let memChart  = null;
+  let rssiChart = null;
+
+  /* ===================== 3. 小工具 ===================== */
+  function clamp(n, min, max) { return n < min ? min : (n > max ? max : n); }
+
+  function hexToRgba(hex, a) {
+    const h = String(hex).replace('#', '');
+    const full = h.length === 3 ? h[0]+h[0]+h[1]+h[1]+h[2]+h[2] : h;
+    const num = parseInt(full, 16);
+    return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + a + ')';
+  }
+
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function nowClock() {
+    const d = new Date();
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+
+  /* 秒 → 1时02分05秒 */
+  function formatUptime(sec) {
+    const total = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return h + '时' + pad2(m) + '分' + pad2(s) + '秒';
+  }
+
+  /* ===================== 4. 数字翻牌器（纯 CSS + JS，无第三方库） ===================== */
+  function buildRollers(box, text) {
+    box.textContent = '';
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charAt(i);
+      if (ch >= '0' && ch <= '9') {
+        const roll = document.createElement('span');
+        roll.className = 'roller';
+        roll.setAttribute('aria-hidden', 'true');
+        const col = document.createElement('span');
+        col.className = 'roller-col';
+        col.style.setProperty('--d', ch);
+        for (let d = 0; d < 10; d++) {
+          const item = document.createElement('span');
+          item.textContent = String(d);
+          col.appendChild(item);
+        }
+        roll.appendChild(col);
+        box.appendChild(roll);
+      } else {
+        const st = document.createElement('span');
+        st.className = 'static';
+        st.textContent = ch;
+        box.appendChild(st);
+      }
+    }
+    box.dataset.value = text;
+    box.dataset.len = String(text.length);
+  }
+
+  /* 只改 transform，不重建 DOM，保证有滑动动画 */
+  function updateRollers(box, text) {
+    const value = String(text);
+    if (box.dataset.value === value) return;
+
+    if (box.dataset.len !== String(value.length)) {
+      buildRollers(box, value);
+      return;
+    }
+    const digits = value.match(/[0-9]/g) || [];
+    const rolls = box.querySelectorAll('.roller');
+    for (let i = 0; i < rolls.length && i < digits.length; i++) {
+      const col = rolls[i].firstElementChild;
+      if (col) col.style.setProperty('--d', digits[i]);
+    }
+    box.dataset.value = value;
+  }
+
+  /* ===================== 5. ECharts 初始化 ===================== */
+  /*
+     【ECharts 初始化说明 · 必看】
+     如果这里报 "echarts is not defined"，100% 是 <head> 里的那行 CDN 没加载成功：
+        · 先确认电脑能上网；
+        · 或者把 CDN 换成本地文件：把 echarts.min.js 下载到 web/ 目录，
+          再把上面那行 script 标签的 src 改成 "./echarts.min.js"（结尾标签照抄不改）；
+        · 改完 Ctrl + F5 强刷。
+     图表实例只创建一次，之后每帧只 setOption 更新数据，绝不重复 new，否则会越来越卡。
+  */
+
+  function chartGradient(from, to, vertical) {
+    if (vertical) {
+      return new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+        { offset: 0, color: from },
+        { offset: 1, color: to }
+      ]);
+    }
+    return new echarts.graphic.LinearGradient(0, 0, 1, 0, [
+      { offset: 0, color: from },
+      { offset: 1, color: to }
+    ]);
+  }
+
+  function initCharts() {
+    if (typeof echarts === 'undefined') {
+      showChartError();
+      return;
+    }
+
+    /* —— 5.1 多轴折线图 —— */
+    teleChart = echarts.init($('teleChart'), null, { renderer: 'canvas' });
+    teleChart.setOption({
+      animation: true,
+      animationDuration: 320,
+      animationDurationUpdate: 320,
+      grid: { left: 44, right: 46, top: 30, bottom: 26 },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: 'rgba(6,12,20,.92)',
+        borderColor: 'rgba(0,229,255,.35)',
+        borderWidth: 1,
+        padding: [6, 10],
+        textStyle: { color: '#d7e6f2', fontSize: 11, fontFamily: MONO },
+        axisPointer: {
+          lineStyle: { color: 'rgba(0,229,255,.45)', type: 'dashed' }
+        },
+        formatter: function (params) {
+          if (!params || !params.length) return '';
+          let out = '';
+          for (let i = 0; i < params.length; i++) {
+            const p = params[i];
+            const unit = p.seriesName.indexOf('电压') >= 0 ? ' V' : ' cm';
+            out += p.marker + p.seriesName + '：' +
+                   (typeof p.value[1] === 'number' ? p.value[1].toFixed(1) : '--') + unit + '<br/>';
+          }
+          return out;
+        }
+      },
+      xAxis: {
+        type: 'value',
+        min: 0,
+        max: MAX_POINTS * POINT_INTERVAL,
+        splitNumber: 6,
+        axisLine: { lineStyle: { color: 'rgba(150,180,205,.28)' } },
+        axisTick: { show: false },
+        axisLabel: {
+          color: C.dim,
+          fontSize: 10,
+          fontFamily: MONO,
+          formatter: function (v) { return Math.round(v - MAX_POINTS * POINT_INTERVAL) + 's'; }
+        },
+        splitLine: { show: true, lineStyle: { color: C.grid, type: 'dashed' } }
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: 'V',
+          min: 4.5,
+          max: 5.4,
+          splitNumber: 3,
+          nameTextStyle: { color: 'rgba(0,229,255,.75)', fontSize: 10, fontFamily: MONO, padding: [0, 22, 0, 0] },
+          axisLine: { show: false },
+          axisTick: { show: false },
+          axisLabel: { color: 'rgba(0,229,255,.75)', fontSize: 10, fontFamily: MONO, formatter: '{value}' },
+          splitLine: { show: true, lineStyle: { color: C.grid, type: 'dashed' } }
+        },
+        {
+          type: 'value',
+          name: 'cm',
+          min: 0,
+          max: 200,
+          splitNumber: 4,
+          nameTextStyle: { color: 'rgba(168,85,247,.8)', fontSize: 10, fontFamily: MONO, padding: [0, 0, 0, 22] },
+          axisLine: { show: false },
+          axisTick: { show: false },
+          axisLabel: { color: 'rgba(168,85,247,.8)', fontSize: 10, fontFamily: MONO },
+          splitLine: { show: false }
+        }
+      ],
+      series: [
+        {
+          name: '电压',
+          type: 'line',
+          yAxisIndex: 0,
+          smooth: true,
+          symbol: 'none',
+          connectNulls: false,
+          lineStyle: {
+            width: 2,
+            color: C.cy,
+            shadowColor: 'rgba(0,229,255,.95)',
+            shadowBlur: 12
+          },
+          areaStyle: {
+            color: chartGradient('rgba(0,229,255,.34)', 'rgba(0,229,255,0)', true)
+          },
+          data: []
+        },
+        {
+          name: '距离',
+          type: 'line',
+          yAxisIndex: 1,
+          smooth: true,
+          symbol: 'none',
+          connectNulls: false,
+          lineStyle: {
+            width: 2,
+            color: C.pu,
+            shadowColor: 'rgba(168,85,247,.95)',
+            shadowBlur: 12
+          },
+          areaStyle: {
+            color: chartGradient('rgba(168,85,247,.3)', 'rgba(168,85,247,0)', true)
+          },
+          data: []
+        }
+      ]
+    });
+
+    /* —— 5.2 双仪表盘 —— */
+    memChart = echarts.init($('memGauge'), null, { renderer: 'canvas' });
+    memChart.setOption(buildGaugeOption({
+      min: 0, max: 100,
+      value: 0,
+      name: 'MEMORY %',
+      color1: C.cy, color2: C.pu,
+      detailColor: C.cy,
+      formatter: function (v) { return Math.round(v) + ''; }
+    }));
+
+    rssiChart = echarts.init($('rssiGauge'), null, { renderer: 'canvas' });
+    rssiChart.setOption(buildGaugeOption({
+      min: -90, max: -30,
+      value: -90,
+      name: 'RSSI dBm',
+      color1: C.pu, color2: C.cy,
+      detailColor: C.cy,
+      formatter: function (v) { return Math.round(v) + ''; }
+    }));
+
+    /* 首屏布局完成后再校准一次尺寸，避免出现 0 高度 */
+    setTimeout(resizeCharts, 120);
+    setTimeout(resizeCharts, 600);
+  }
+
+  function buildGaugeOption(opt) {
+    return {
+      animationDuration: 700,
+      animationDurationUpdate: 500,
+      series: [{
+        type: 'gauge',
+        startAngle: 212,
+        endAngle: -32,
+        min: opt.min,
+        max: opt.max,
+        radius: '88%',
+        center: ['50%', '56%'],
+        splitNumber: 4,
+        progress: {
+          show: true,
+          width: 9,
+          roundCap: true,
+          itemStyle: {
+            color: chartGradient(opt.color1, opt.color2)
+          }
+        },
+        axisLine: {
+          roundCap: true,
+          lineStyle: {
+            width: 9,
+            color: [[1, 'rgba(140,180,210,.13)']]
+          }
+        },
+        pointer: { show: false },
+        anchor: { show: false },
+        axisTick: { show: false },
+        splitLine: {
+          show: true,
+          length: 4,
+          distance: -13,
+          lineStyle: { color: 'rgba(140,180,210,.28)', width: 1 }
+        },
+        axisLabel: { show: false },
+        title: {
+          show: true,
+          offsetCenter: [0, '64%'],
+          color: C.dim,
+          fontSize: 9,
+          fontFamily: MONO
+        },
+        detail: {
+          valueAnimation: true,
+          offsetCenter: [0, '2%'],
+          color: opt.detailColor,
+          fontSize: 22,
+          fontWeight: 700,
+          fontFamily: MONO,
+          formatter: opt.formatter
+        },
+        data: [{ value: opt.value, name: opt.name }]
+      }]
+    };
+  }
+
+  function showChartError() {
+    const box = $('teleChart');
+    if (!box) return;
+    const tip = document.createElement('div');
+    tip.className = 'chart-error';
+    tip.innerHTML = '图表库 ECharts 没有加载成功<br>请检查网络，或更换 CDN 地址后按 Ctrl + F5 刷新<br>（按 F12 打开 Console 查看具体报错）';
+    box.appendChild(tip);
+  }
+
+  /* ===================== 6. 图表数据更新 ===================== */
+  function updateCharts(d) {
+    if (!teleChart) return;
+
+    const hasVolt = typeof d.voltage === 'number' && isFinite(d.voltage);
+    const hasDist = typeof d.distance === 'number' && isFinite(d.distance);
+
+    if (hasVolt || hasDist) {
+      state.volt.push(hasVolt ? d.voltage : null);
+      state.dist.push(hasDist ? d.distance : null);
+
+      while (state.volt.length > MAX_POINTS) {
+        state.volt.shift();
+        state.dist.shift();
+      }
+
+      const span = MAX_POINTS * POINT_INTERVAL;
+      const offset = MAX_POINTS - state.volt.length;
+      const voltData = [];
+      const distData = [];
+
+      for (let i = 0; i < state.volt.length; i++) {
+        const x = (i + offset) * POINT_INTERVAL;
+        if (state.volt[i] !== null) voltData.push([x, Number(state.volt[i].toFixed(2))]);
+        if (state.dist[i] !== null) distData.push([x, Number(state.dist[i].toFixed(1))]);
+      }
+
+      teleChart.setOption({
+        xAxis: { max: span },
+        series: [
+          { name: '电压', data: voltData },
+          { name: '距离', data: distData }
+        ]
+      });
+    }
+
+    /* 内存仪表盘：超过 80% 变红 */
+    if (typeof d.memory_usage === 'number' && isFinite(d.memory_usage) && memChart) {
+      const mem = clamp(d.memory_usage, 0, 100);
+      const hot = mem > 80;
+      memChart.setOption({
+        series: [{
+          progress: {
+            itemStyle: {
+              color: hot ? chartGradient('#ff2d55', '#ff8098') : chartGradient(C.cy, C.pu)
+            }
+          },
+          detail: { color: hot ? C.danger : C.cy },
+          data: [{ value: Number(mem.toFixed(1)), name: 'MEMORY %' }]
+        }]
+      });
+    }
+
+    /* 信号仪表盘：低于 -80dBm 变红 */
+    if (typeof d.wifi_rssi === 'number' && isFinite(d.wifi_rssi) && rssiChart) {
+      const rssi = clamp(d.wifi_rssi, -90, -30);
+      const weak = rssi < -80;
+      rssiChart.setOption({
+        series: [{
+          progress: {
+            itemStyle: {
+              color: weak ? chartGradient('#ff2d55', '#ff8098') : chartGradient(C.pu, C.cy)
+            }
+          },
+          detail: { color: weak ? C.danger : C.cy },
+          data: [{ value: Math.round(rssi), name: 'RSSI dBm' }]
+        }]
+      });
+    }
+  }
+
+  /* ===================== 7. 数字卡片 / 状态面板更新 ===================== */
+  function updateCards(d) {
+    /* 7.1 延迟 */
+    if (typeof d.latency === 'number' && isFinite(d.latency)) {
+      const lat = Math.round(d.latency);
+      updateRollers(latencyRoll, String(lat));
+      if (lat > 250) latencyValue.classList.add('is-warn');
+      else latencyValue.classList.remove('is-warn');
+    }
+
+    /* 7.2 运行时长 */
+    if (typeof d.uptime === 'number' && isFinite(d.uptime)) {
+      updateRollers(uptimeRoll, formatUptime(d.uptime));
+    }
+
+    /* 7.3 电机 PWM */
+    if (Array.isArray(d.motor_pwm) && d.motor_pwm.length >= 2) {
+      const l = clamp(Math.round(Number(d.motor_pwm[0]) || 0), 0, 100);
+      const r = clamp(Math.round(Number(d.motor_pwm[1]) || 0), 0, 100);
+      updateRollers(pwmRollL, String(l));
+      updateRollers(pwmRollR, String(r));
+      pwmBarL.style.width = l + '%';
+      pwmBarR.style.width = r + '%';
+      state.pwm[0] = l;
+      state.pwm[1] = r;
+      updateModelHint();
+    }
+
+    /* 7.4 电压 / 距离小胶囊 */
+    if (typeof d.voltage === 'number' && isFinite(d.voltage)) {
+      voltChip.textContent = d.voltage.toFixed(2);
+    }
+    if (typeof d.distance === 'number' && isFinite(d.distance)) {
+      distChip.textContent = d.distance.toFixed(1);
+    }
+
+    /* 7.5 状态大字 */
+    if (typeof d.status === 'string' && d.status) {
+      statusValue.textContent = d.status;
+      state.status = d.status;
+    }
+
+    /* 7.6 情绪 → 配色 + 呼吸 */
+    if (typeof d.emotion === 'string' && d.emotion) {
+      applyEmotion(d.emotion);
+    }
+
+    /* 7.7 模式徽章 */
+    if (typeof d.mode === 'string' && d.mode) {
+      applyMode(d.mode);
+    }
+
+    /* 7.8 在线客户端数 */
+    if (typeof d.clients === 'number' && isFinite(d.clients)) {
+      clientsValue.textContent = String(d.clients);
+    }
+
+    lastValue.textContent = nowClock();
+  }
+
+  function applyEmotion(name) {
+    const key = String(name).toLowerCase();
+    const meta = EMOTION[key] || EMOTION.neutral;
+    state.emotion = EMOTION[key] ? key : 'neutral';   // 3D 呼吸感读它
+    /* 全局情绪联动：只改 body 的一个属性，整页光效由 CSS 接管 */
+    document.body.setAttribute('data-emotion', EMOTION[key] ? key : 'neutral');
+    statusPanel.style.setProperty('--emo', meta.color);
+    statusPanel.style.borderColor = hexToRgba(meta.color, 0.5);
+    statusValue.style.color = meta.color;
+    emotionValue.textContent = key;
+    emotionValue.style.color = meta.color;
+    emoCn.textContent = meta.cn;
+    const dot = statusPanel.querySelector('.emo-dot');
+    if (dot) {
+      dot.style.background = meta.color;
+      dot.style.boxShadow = '0 0 10px ' + meta.color;
+    }
+  }
+
+  /* [联调补丁 2] 三种数据来源：串口真机 / WiFi 无线 / 模拟 */
+  function applyMode(mode) {
+    const m = String(mode).toLowerCase();
+    if (m === 'serial') {
+      modeBadge.textContent = '串口真机';
+      modeBadge.setAttribute('data-mode', 'serial');
+    } else if (m === 'wifi') {
+      modeBadge.textContent = 'WiFi 无线';
+      modeBadge.setAttribute('data-mode', 'wifi');
+    } else {
+      modeBadge.textContent = '模拟数据';
+      modeBadge.setAttribute('data-mode', 'sim');
+    }
+  }
+
+  /* ===================== 8. 日志终端 ===================== */
+  const LEVEL_CLASS = { INFO: 1, WARNING: 1, ERROR: 1, DEBUG: 1 };
+
+  function addLogLine(item) {
+    const level = String(item.level || 'INFO').toUpperCase();
+    const safeLevel = LEVEL_CLASS[level] ? level : 'DEBUG';
+    const time = item.time ? String(item.time) : nowClock();
+
+    const line = document.createElement('div');
+    line.className = 'log-line lv-' + safeLevel;
+
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = '[' + time + ']';
+
+    const lv = document.createElement('span');
+    lv.className = 'lv lv-' + safeLevel;
+    lv.textContent = safeLevel;
+
+    const m = document.createElement('span');
+    m.className = 'm';
+    m.textContent = item.message == null ? '' : String(item.message);
+
+    line.appendChild(t);
+    line.appendChild(lv);
+    line.appendChild(m);
+    logBody.appendChild(line);
+  }
+
+  function trimLogs() {
+    while (logBody.childElementCount > MAX_LOG_LINES) {
+      logBody.removeChild(logBody.firstElementChild);
+    }
+  }
+
+  function scrollLogToBottom() {
+    logBody.scrollTop = logBody.scrollHeight;
+  }
+
+  /* 追加后端日志：按 id 去重，只添加没见过的 */
+  function appendLogs(logs) {
+    if (!Array.isArray(logs) || logs.length === 0) return;   // logs 可能是空数组，直接返回即可，不报错
+
+    let appended = false;
+    for (let i = 0; i < logs.length; i++) {
+      const item = logs[i];
+      if (!item || typeof item !== 'object') continue;
+
+      if (item.id !== undefined && item.id !== null) {
+        const key = String(item.id);
+        if (state.seenLogIds.has(key)) continue;
+        state.seenLogIds.add(key);
+        if (state.seenLogIds.size > 4000) state.seenLogIds.clear();
+      }
+
+      addLogLine(item);
+      appended = true;
+    }
+
+    if (!appended) return;
+    trimLogs();
+    if (state.autoScroll) scrollLogToBottom();
+  }
+
+  /* 前端自己的提示日志（重连、连接成功等） */
+  function appendSystemLog(level, message) {
+    addLogLine({ time: nowClock(), level: level, message: message });
+    trimLogs();
+    if (state.autoScroll) scrollLogToBottom();
+  }
+
+  /* 用户手动上滑 → 暂停自动滚动；滑回底部 → 恢复 */
+  logBody.addEventListener('scroll', function () {
+    const nearBottom = logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight < 24;
+    state.autoScroll = nearBottom;
+    logState.textContent = nearBottom ? '自动滚动' : '已暂停';
+    if (nearBottom) logState.classList.remove('paused');
+    else logState.classList.add('paused');
+  });
+
+  clearBtn.addEventListener('click', function () {
+    logBody.textContent = '';
+    state.autoScroll = true;
+    logState.textContent = '自动滚动';
+    logState.classList.remove('paused');
+  });
+
+  /* ===================== 9. 连接指示灯 ===================== */
+  function setConn(stateName) {
+    state.conn = stateName;
+    connBox.setAttribute('data-state', stateName);
+
+    if (stateName === 'connected') {
+      connText.textContent = '已连接 · 数据实时更新中';
+    } else if (stateName === 'connecting') {
+      connText.textContent = '正在连接 ' + WS_URL;
+    } else {
+      connText.textContent = '后端未连接，请检查 ' + WS_PORT + ' 端口是否启动';
+    }
+  }
+
+  /* ===================== 10. WebSocket 主逻辑 ===================== */
+  /*
+     【WebSocket 代码块说明 · 排错必看】
+     1) 连不上的第一反应：浏览器地址栏直接打开 http://127.0.0.1:8000/api/health
+        · 有 JSON 返回  → 后端活着，问题在 WS 路径（应为 /ws）或端口被占用；
+        · 打不开         → 后端没启动，去运行 python monitor_server.py。
+     2) 想确认数据在不在流动：F12 → Network → 筛选 WS → 刷新 → 点开 ws → Messages。
+     3) 前端已经内置自动重连（每 2 秒一次），后端起来后无需刷新页面，会自己变绿。
+     4) 5 秒收不到任何数据也会判定为断开（防止「假连接」：TCP 还在但数据停了）。
+     5) 换端口只改文件顶部那一行 const WS_PORT = 8000;  别改这里。
+  */
+
+  function scheduleReconnect() {
+    if (state.retryTimer) return;
+    state.retryTimer = setTimeout(function () {
+      state.retryTimer = null;
+      connectWS();
+    }, RECONNECT_DELAY);
+  }
+
+  function markDisconnected() {
+    const firstTime = state.conn !== 'disconnected';
+    setConn('disconnected');
+    if (firstTime) {
+      appendSystemLog('WARNING', 'WebSocket 断开，' + (RECONNECT_DELAY / 1000) + ' 秒后重连…');
+    }
+    scheduleReconnect();
+  }
+
+  function connectWS() {
+    if (state.retryTimer) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+    }
+
+    /* 先彻底废弃旧连接，避免重复的连接和消息 */
+    if (state.socket) {
+      const old = state.socket;
+      state.socket = null;
+      old.onopen = old.onmessage = old.onerror = old.onclose = null;
+      try { old.close(); } catch (e) { /* 忽略：旧连接可能已经关闭 */ }
+    }
+
+    setConn('connecting');
+    state.lastFrameAt = 0;
+
+    let socket;
+    try {
+      socket = new WebSocket(WS_URL);
+    } catch (e) {
+      markDisconnected();
+      return;
+    }
+    state.socket = socket;
+
+    socket.onopen = function () {
+      if (state.socket !== socket) return;
+      /* 握手成功，但还没收到数据，先继续显示"正在连接"，等第一帧再变绿 */
+      setConn('connecting');
+      state.lastFrameAt = Date.now();
+    };
+
+    socket.onmessage = function (event) {
+      if (state.socket !== socket) return;
+
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch (e) {
+        return;   // 非 JSON 帧（心跳字符串等）直接忽略，不报错
+      }
+
+      state.lastFrameAt = Date.now();
+
+      if (state.conn !== 'connected') {
+        setConn('connected');
+        if (state.everConnected) appendSystemLog('INFO', 'WebSocket 已重新连接');
+        else appendSystemLog('INFO', 'WebSocket 已连接 · ' + WS_URL);
+        state.everConnected = true;
+      }
+
+      handleFrame(msg);
+    };
+
+    socket.onerror = function () {
+      if (state.socket !== socket) return;
+      markDisconnected();
+    };
+
+    socket.onclose = function () {
+      if (state.socket !== socket) return;
+      markDisconnected();
+    };
+  }
+
+  /* ===================== 11. 帧分发 ===================== */
+  function handleFrame(msg) {
+    if (!msg || typeof msg !== 'object') return;
+
+    /* 控制台 1.0：对话帧（用户 / 助手），统一走气泡区，不进日志终端 */
+    if (msg.type === 'chat') {
+      appendChatMessage(msg);
+      return;
+    }
+
+    /* 控制台 1.0：遥控受理回执 */
+    if (msg.type === 'ack') {
+      if (typeof msg.action === 'string' && msg.action) setDrive(msg.action);
+      return;
+    }
+
+    /* hello 帧：带历史日志 + 对话历史 + 当前快照 */
+    if (msg.type === 'hello') {
+      if (Array.isArray(msg.logs)) appendLogs(msg.logs);
+      if (Array.isArray(msg.chat)) {
+        for (let i = 0; i < msg.chat.length; i++) appendChatMessage(msg.chat[i]);
+      }
+      const snap = msg.snapshot || msg.current || msg.data || null;
+      if (snap && typeof snap === 'object') {
+        applySnapshot(snap);
+      } else if (msg.voltage !== undefined || msg.status !== undefined || msg.uptime !== undefined) {
+        /* 兼容另一种后端写法：hello 帧里直接把快照字段平铺在同一层 */
+        applySnapshot(msg);
+      }
+      return;
+    }
+
+    /* data 帧 */
+    if (Array.isArray(msg.logs)) appendLogs(msg.logs);
+    applySnapshot(msg);
+  }
+
+  function applySnapshot(d) {
+    try {
+      updateCharts(d);
+      updateCards(d);
+      updateSafety(d);
+    } catch (err) {
+      /* 单帧数据异常不应让整个大屏挂掉 */
+      if (window.console && console.warn) console.warn('[monitor] 帧处理失败：', err);
+    }
+  }
+
+  /* 控制台 1.0：动作与障碍告警（单独拆出来，任何一帧都能安全调用） */
+  function updateSafety(d) {
+    if (typeof d.drive === 'string' && d.drive) setDrive(d.drive);
+    /* warning 字段「存在」才处理：老后端不带这个字段时不要误判为解除 */
+    if (Object.prototype.hasOwnProperty.call(d, 'warning')) {
+      updateWarning(d.warning, d.distance);
+    }
+  }
+
+  /* ===================== 12. 遥控摇杆 =====================
+     【设计要点 · 别改坏】
+     · 用 pointer 事件（pointerdown/up/cancel/leave），一套代码同时吃鼠标和手指；
+     · pointerdown 就发指令，不等 click —— 手机上才跟手；
+     · 松手 / 移出 / 手指划走 一律补一次 stop，避免车一直走；
+     · 150ms 节流：连点同一个方向不会把后端刷爆。
+  */
+  function initJoystick() {
+    if (!joystick) return;
+
+    joystick.addEventListener('pointerdown', function (e) {
+      const btn = e.target && e.target.closest ? e.target.closest('.jbtn') : null;
+      if (!btn) return;
+      e.preventDefault();
+      pressAction(btn);
+    });
+
+    joystick.addEventListener('pointerup', releaseAction);
+    joystick.addEventListener('pointercancel', releaseAction);
+    joystick.addEventListener('pointerleave', releaseAction);
+
+    /* 手指出摇杆范围后再松开，pointerup 可能落在别处，这里兜底 */
+    document.addEventListener('pointerup', releaseAction);
+    document.addEventListener('pointercancel', releaseAction);
+    /* [安全补丁] 松手时鼠标移出窗口 / 切标签页 / 浏览器失焦 → 也必须停，
+       否则按住定时器会一直续发，车会自己跑。 */
+    window.addEventListener('pointerup', releaseAction);
+    window.addEventListener('blur', releaseAction);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) releaseAction();
+    });
+  }
+
+  /* [联调补丁 3] 按住不放时每 2 秒续发一次（固件单次动作上限 5 秒，松开才停）
+     [安全补丁] 加三重兜底：最长 20 秒强制停、窗口失焦停、页面隐藏停。
+     没有这三条，一旦 pointerup 丢失（比如松手时鼠标移出窗口），
+     定时器会一直续发，车就会自己乱跑。 */
+  const HOLD_MAX_MS = 20000;
+
+  function stopHoldRepeat() {
+    if (state.holdTimer) {
+      clearInterval(state.holdTimer);
+      state.holdTimer = null;
+    }
+    if (state.holdDeadline) {
+      clearTimeout(state.holdDeadline);
+      state.holdDeadline = null;
+    }
+  }
+
+  function startHoldRepeat(action) {
+    stopHoldRepeat();
+    if (action === 'stop') return;
+    state.holdTimer = setInterval(function () {
+      if (state.pressAction === action) sendControl(action);
+    }, 2000);
+    state.holdDeadline = setTimeout(function () {
+      if (state.pressAction) {
+        state.pressAction = null;
+        stopHoldRepeat();
+        sendControl('stop');
+        showToast('按住超时，已自动停', true);
+      }
+    }, HOLD_MAX_MS);
+  }
+
+  function pressAction(btn) {
+    const action = btn.getAttribute('data-action');
+    if (!action) return;
+
+    if (document.body.classList.contains('warn-lock')) {
+      showToast('紧急告警锁定中', true);
+      return;
+    }
+
+    const now = Date.now();
+    if (action !== 'stop' && now - state.lastControlAt < JOY_THROTTLE) {
+      btn.classList.add('is-press');    // 节流命中：只做按下视觉反馈，不重复发请求
+      return;
+    }
+
+    state.lastControlAt = now;
+    state.pressAction = action;
+    btn.classList.add('is-press');
+    sendControl(action);
+    startHoldRepeat(action);
+  }
+
+  function releaseAction() {
+    if (!state.pressAction) return;
+    const action = state.pressAction;
+    state.pressAction = null;
+    stopHoldRepeat();
+
+    const pressed = joystick.querySelectorAll('.jbtn.is-press');
+    for (let i = 0; i < pressed.length; i++) pressed[i].classList.remove('is-press');
+
+    if (action !== 'stop') sendControl('stop');   // 松手必须补 stop
+  }
+
+  /* 发一条遥控指令；失败写日志 + 摇杆闪红，绝不 throw 到外层 */
+  function sendControl(action) {
+    const cn = ACTION_CN[action] || action;
+    try {
+    fetch(CONTROL_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: action })
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      if (!d || d.ok !== true) throw new Error('后端返回 ok=false');
+      setDrive(typeof d.action === 'string' && d.action ? d.action : action);
+      showToast('已发送：' + (d.cn || cn), false);
+    }).catch(function (err) {
+      joyError();
+      showToast('指令失败：' + err.message, true);
+      appendSystemLog('ERROR', '遥控指令失败（' + action + '）：' + err.message);
+    });
+    } catch (e) {
+      joyError();
+      appendSystemLog('ERROR', '遥控请求发不出去（' + action + '）：' + e.message);
+    }
+  }
+
+  let toastTimer = null;
+  function showToast(text, isErr) {
+    if (!joyToast) return;
+    joyToast.textContent = text;
+    if (isErr) joyToast.classList.add('err');
+    else joyToast.classList.remove('err');
+    joyToast.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { joyToast.classList.remove('show'); }, TOAST_MS);
+  }
+
+  function joyError() {
+    if (!joystick) return;
+    joystick.classList.add('is-error');
+    setTimeout(function () { joystick.classList.remove('is-error'); }, 700);
+  }
+
+  /* 当前动作 → 徽章 + 3D 提示行 */
+  function setDrive(action) {
+    const a = String(action || 'stop').toLowerCase();
+    state.drive = ACTION_CN[a] ? a : 'stop';
+    if (driveBadge) {
+      driveBadge.textContent = ACTION_CN[state.drive];
+      driveBadge.setAttribute('data-drive', state.drive);
+    }
+    updateModelHint();
+  }
+
+  function updateModelHint() {
+    if (!modelHint) return;
+    modelHint.textContent = 'DRIVE ' + state.drive + ' · PWM ' + state.pwm[0] + ' / ' + state.pwm[1];
+  }
+
+  /* ===================== 13. 文字对话 =====================
+     【关键规则】发出去的消息不在本地回显，统一等 WebSocket 推回来再上屏，
+     这样 user 和 assistant 两条都由后端广播，永远不会出现"一屏两条一样的"。
+  */
+  function initChat() {
+    if (!chatForm) return;
+    chatForm.addEventListener('submit', function (e) {
+      e.preventDefault();          // 不让页面刷新；回车提交也走这里
+      sendChat();
+    });
+  }
+
+  function sendChat() {
+    if (!chatInput || state.chatSending) return;
+    const text = chatInput.value.trim();
+    if (!text) return;             // 空字符串不发
+
+    state.chatSending = true;
+    chatInput.disabled = true;
+    chatSend.disabled = true;
+    setChatState('发送中…', 'busy');
+    chatInput.value = '';          // 立即清空
+
+    try {
+    fetch(CHAT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text })
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      if (!d || d.ok !== true) throw new Error('后端返回 ok=false');
+      setChatState('已送达', '');
+      /* 这里【不】渲染 d.reply：等 WS 的 chat 帧回来再上屏，避免重复 */
+    }).catch(function (err) {
+      setChatState('发送失败', 'error');
+      appendSystemLog('ERROR', '发送对话失败：' + err.message);
+    }).then(function () {
+      state.chatSending = false;
+      chatInput.disabled = false;
+      chatSend.disabled = false;
+      chatInput.focus();
+    });
+    } catch (e) {
+      state.chatSending = false;
+      chatInput.disabled = false;
+      chatSend.disabled = false;
+      setChatState('发送失败', 'error');
+      appendSystemLog('ERROR', '对话请求发不出去：' + e.message);
+    }
+  }
+
+  function setChatState(text, cls) {
+    if (!chatState) return;
+    chatState.textContent = text;
+    chatState.className = 'chat-state' + (cls ? ' is-' + cls : '');
+  }
+
+  /* 收到 WS 的 chat 帧（或 hello 里的历史）→ 上屏一个气泡 */
+  function appendChatMessage(m) {
+    if (!m || typeof m !== 'object') return;
+    const role = (m.role === 'user') ? 'user' : 'assistant';
+    const text = (m.text === null || m.text === undefined) ? '' : String(m.text).trim();
+    if (!text) return;
+
+    /* 去重：重连后 hello 会重发最近 30 条历史，靠这个 key 挡掉 */
+    const stamp = (m.ts === null || m.ts === undefined) ? '' : String(m.ts);
+    const key = role + '|' + stamp + '|' + text;
+    if (state.chatKeys.has(key)) return;
+    state.chatKeys.add(key);
+    if (state.chatKeys.size > 400) state.chatKeys.clear();
+
+    pushBubble(role, text, m.emotion, m.ts);
+  }
+
+  function pushBubble(role, text, emotion, ts) {
+    if (!chatBody) return;
+    if (chatEmpty && chatEmpty.parentNode) chatEmpty.parentNode.removeChild(chatEmpty);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'bubble ' + role;
+
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble-text';
+    bubble.textContent = text;
+    wrap.appendChild(bubble);
+
+    const meta = document.createElement('div');
+    meta.className = 'bubble-meta';
+
+    if (role === 'assistant' && emotion) {
+      const info = EMOTION[String(emotion).toLowerCase()];
+      const dot = document.createElement('i');
+      dot.style.color = info ? info.color : '#a855f7';
+      dot.style.background = info ? info.color : '#a855f7';
+      meta.appendChild(dot);
+      const tag = document.createElement('span');
+      tag.textContent = info ? info.cn : String(emotion);
+      meta.appendChild(tag);
+    }
+
+    const time = document.createElement('span');
+    time.textContent = formatChatTime(ts);
+    meta.appendChild(time);
+
+    wrap.appendChild(meta);
+    chatBody.appendChild(wrap);
+
+    while (chatBody.childElementCount > MAX_CHAT_BUBBLES) {
+      chatBody.removeChild(chatBody.firstElementChild);
+    }
+    chatBody.scrollTop = chatBody.scrollHeight;   // 新消息自动到底
+  }
+
+  /* ts 可能是秒也可能是毫秒，这里都兼容 */
+  function formatChatTime(ts) {
+    let n = Number(ts);
+    if (!isFinite(n) || n <= 0) return nowClock();
+    if (n > 1e12) n = n / 1000;               // 毫秒 → 秒
+    const d = new Date(n * 1000);
+    if (isNaN(d.getTime())) return nowClock();
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+
+  /* ===================== 14. 全局情绪（body[data-emotion]） ===================== */
+  function initGlobalEmotion() {
+    if (!document.body.getAttribute('data-emotion')) {
+      document.body.setAttribute('data-emotion', 'neutral');
+    }
+  }
+
+  /* ===================== 15. 紧急告警弹窗 =====================
+     【为什么要做去重】后端每 0.5 秒推一帧，如果每帧都弹窗，用户根本关不掉。
+     规则：只在 warning 从「空」变成「有值」时弹一次；warning 变回 null 自动关；
+     手动关掉后若 warning 仍在，5 秒之后才允许再次弹。
+  */
+  function initWarningModal() {
+    if (!warnModal) return;
+    warnOk.addEventListener('click', function () { closeWarning(true); });
+    warnMask.addEventListener('click', function () { closeWarning(true); });
+    document.addEventListener('keydown', function (e) {
+      if ((e.key === 'Escape' || e.keyCode === 27) && state.warnOpen) closeWarning(true);
+    });
+  }
+
+  function updateWarning(warning, distance) {
+    const hasWarn = !(warning === null || warning === undefined || warning === '' || warning === false);
+
+    if (hasWarn) {
+      const distTxt = (typeof distance === 'number' && isFinite(distance))
+        ? distance.toFixed(1) + ' cm'
+        : '-- cm';
+      /* 标题直接用后端给的 warning 原文（通常就是「障碍物过近」），副行只放距离，不重复 */
+      if (warnTitle) {
+        warnTitle.textContent = (typeof warning === 'string' && warning.trim())
+          ? warning.trim()
+          : '障碍物过近';
+      }
+      warnText.textContent = '当前距离 ' + distTxt;
+
+      if (!state.warnOpen && Date.now() >= state.warnSuppressUntil) openWarning();
+    } else {
+      state.warnSuppressUntil = 0;                 // 警情解除，下次立刻能弹
+      if (state.warnOpen) closeWarning(false);
+    }
+  }
+
+  function openWarning() {
+    state.warnOpen = true;
+    warnModal.hidden = false;
+    document.body.classList.add('warn-lock');      // 摇杆置灰（安全逻辑）
+
+    /* 车还在动就先停住，避免撞上去 */
+    if (state.drive !== 'stop') {
+      sendControl('stop');
+      appendSystemLog('WARNING', '紧急告警：已自动发送停止指令');
+    }
+  }
+
+  function closeWarning(manual) {
+    if (!state.warnOpen) return;
+    state.warnOpen = false;
+    warnModal.hidden = true;
+    document.body.classList.remove('warn-lock');
+
+    if (manual) {
+      state.warnSuppressUntil = Date.now() + WARN_REOPEN_MS;
+      appendSystemLog('WARNING', '已手动关闭告警弹窗，' + (WARN_REOPEN_MS / 1000) + ' 秒内不再弹出');
+    }
+  }
+
+  /* ===================== 16. 3D 车体（可选模块，必须优雅降级） =====================
+     【降级规则】Three.js 没加载成功时只显示一行提示文字，绝不抛错、绝不影响其它面板。
+  */
+  function init3D() {
+    if (!modelBox) return;
+
+    if (typeof THREE === 'undefined') {
+      showModelFallback('3D 模型库（Three.js）没有加载成功<br>其余功能完全不受影响');
+      return;
+    }
+
+    let renderer, scene, camera, carPivot, car;
+    let wheelL = null, wheelR = null;              // 左右后轮：两个完全独立的 Mesh，各自转
+    let casterPivot = null, casterWheel = null;    // 前置万向轮（含转向拨叉）
+    let lastW = 0;
+    let lastH = 0;
+
+    /* —— 物理动画状态：全部在渲染循环里用 lerp / 弹簧阻尼推进，不引任何动画库 —— */
+    const phys = {
+      spinL: 0,          // 左后轮当前角速度 rad/s（向目标值缓动）
+      spinR: 0,          // 右后轮当前角速度
+      yaw: 0,            // 差速偏航角 rad
+      pitch: 0,          // 俯仰角 rad（负 = 抬头，正 = 点头）
+      pitchVel: 0,       // 俯仰角速度
+      smoothPwm: 0,      // 平滑后的平均 PWM，用来算加速度
+      prevRaw: 0,        // 上一帧原始平均 PWM，用来捕捉「急停」那一瞬间
+      brakeFired: false, // 一次急停只补一记惯性冲量
+      breathe: 0,        // 呼吸幅度 0~1（平滑开关，避免突变）
+      t: 0
+    };
+
+    try {
+      const w0 = modelBox.clientWidth || 320;
+      const h0 = modelBox.clientHeight || 160;
+
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(w0, h0, false);
+      renderer.setClearColor(0x000000, 0);
+      renderer.domElement.style.width = '100%';
+      renderer.domElement.style.height = '100%';
+      renderer.domElement.style.display = 'block';
+      modelBox.insertBefore(renderer.domElement, modelBox.firstChild);
+
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(42, w0 / h0, 0.1, 120);
+      camera.position.set(2.16, 1.56, 3.02);
+      camera.lookAt(0, 0.44, 0.08);
+
+      scene.add(new THREE.HemisphereLight(0x9fd8ff, 0x05060a, 1.4));
+      const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+      dirLight.position.set(4, 6, 5);
+      scene.add(dirLight);
+      const cyanLight = new THREE.PointLight(0x00e5ff, 26, 20);
+      cyanLight.position.set(3.4, 2.8, 3.2);
+      scene.add(cyanLight);
+      const purpleLight = new THREE.PointLight(0xa855f7, 12, 18);
+      purpleLight.position.set(-3.6, 2.2, -2.6);
+      scene.add(purpleLight);
+
+      /* 地面网格，给一点纵深 */
+      const grid = new THREE.GridHelper(14, 14, 0x0f5566, 0x082430);
+      grid.position.y = -0.06;
+      if (grid.material) {
+        grid.material.transparent = true;
+        grid.material.opacity = 0.55;
+      }
+      scene.add(grid);
+
+      /* ——— 车体骨架：carPivot（只负责上下浮动）→ car（负责偏航 + 俯仰） ———
+         坐标约定：车头朝 +Z，车宽沿 X，车长沿 Z。
+         后轮轴沿 X，所以 wheel.rotation.x 就是「往前滚」，方向和量都对得上。 */
+      carPivot = new THREE.Group();
+      carPivot.position.y = 0.04;
+      car = new THREE.Group();
+      carPivot.add(car);
+      scene.add(carPivot);
+
+      /* 车身：扁平长方体 + 青色发光描边（短车身 + 窄底盘，轮子才会露在外面） */
+      const bodyGeo = new THREE.BoxGeometry(1.44, 0.56, 2.34);
+      const bodyMesh = new THREE.Mesh(bodyGeo, new THREE.MeshStandardMaterial({
+        color: 0x1a2431,
+        metalness: 0.78,
+        roughness: 0.34
+      }));
+      bodyMesh.position.y = 0.59;
+      car.add(bodyMesh);
+
+      const bodyEdges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(bodyGeo),
+        new THREE.LineBasicMaterial({ color: 0x00e5ff, transparent: true, opacity: 0.92 })
+      );
+      bodyEdges.position.copy(bodyMesh.position);
+      car.add(bodyEdges);
+
+      /* 车顶小舱：整体略靠后，让车头显得更长（2WD 小车的典型比例） */
+      const topGeo = new THREE.BoxGeometry(1.0, 0.38, 1.1);
+      const topMesh = new THREE.Mesh(topGeo, new THREE.MeshStandardMaterial({
+        color: 0x0e141d,
+        metalness: 0.7,
+        roughness: 0.4
+      }));
+      topMesh.position.set(0, 1.03, -0.26);
+      car.add(topMesh);
+      const topEdges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(topGeo),
+        new THREE.LineBasicMaterial({ color: 0xa855f7, transparent: true, opacity: 0.85 })
+      );
+      topEdges.position.copy(topMesh.position);
+      car.add(topEdges);
+
+      /* 车头：一个朝前的小圆盘（超声波传感器）+ 一颗绿色指示点 */
+      const sensorGeo = new THREE.CylinderGeometry(0.17, 0.17, 0.1, 20);
+      sensorGeo.rotateX(Math.PI / 2);
+      const sensor = new THREE.Mesh(sensorGeo, new THREE.MeshStandardMaterial({
+        color: 0x0a1017, metalness: 0.6, roughness: 0.35,
+        emissive: 0x00e5ff, emissiveIntensity: 0.7
+      }));
+      sensor.position.set(0, 0.72, 1.18);
+      car.add(sensor);
+
+      const eye = new THREE.Mesh(
+        new THREE.SphereGeometry(0.1, 14, 12),
+        new THREE.MeshBasicMaterial({ color: 0x22ff88 })
+      );
+      eye.position.set(0, 0.72, 1.25);
+      car.add(eye);
+
+      /* ——— 2WD 驱动轮 ×2：后置、比万向轮明显更大 ——— */
+      const WHEEL_R = 0.5;
+      const wheelGeo = new THREE.CylinderGeometry(WHEEL_R, WHEEL_R, 0.34, 26);
+      wheelGeo.rotateZ(Math.PI / 2);                 // 轴向从 Y 转到 X
+      const wheelMat = new THREE.MeshStandardMaterial({
+        color: 0x26343f,                             // 不能太黑，否则整块轮胎融进背景
+        metalness: 0.3,
+        roughness: 0.82,
+        emissive: 0x071b24,
+        emissiveIntensity: 1.2
+      });
+      const rimMat = new THREE.MeshBasicMaterial({ color: 0x00e5ff, transparent: true, opacity: 0.8 });
+      const hubMat = new THREE.MeshStandardMaterial({
+        color: 0x2a4453, metalness: 0.6, roughness: 0.35,
+        emissive: 0x0d4d5e, emissiveIntensity: 1.4
+      });
+
+      /* 造一个后轮：外层只定位，内层 Mesh 负责自转。返回真正要转的 Mesh。 */
+      function buildDriveWheel(x) {
+        const holder = new THREE.Group();
+        holder.position.set(x, WHEEL_R, -0.86);      // y = 半径 → 轮子刚好贴地
+
+        const tire = new THREE.Mesh(wheelGeo, wheelMat);
+
+        /* 轮辐：纯圆柱转起来看不出来，加两根辐条才能肉眼看见「在转」 */
+        for (let s = 0; s < 2; s++) {
+          const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.06, 0.78), hubMat);
+          spoke.rotation.x = s * Math.PI / 2;
+          tire.add(spoke);
+        }
+        /* 轮毂中心：一个亮一点的圆盘 */
+        const hub = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.13, 0.13, 0.37, 16).rotateZ(Math.PI / 2),
+          hubMat
+        );
+        tire.add(hub);
+        /* 轮圈：贴在轮子外沿的一圈青色光，随轮子一起转 */
+        const rim = new THREE.Mesh(
+          new THREE.TorusGeometry(WHEEL_R - 0.02, 0.032, 8, 40).rotateY(Math.PI / 2),
+          rimMat
+        );
+        tire.add(rim);
+
+        holder.add(tire);
+        car.add(holder);
+        return tire;
+      }
+      wheelL = buildDriveWheel(-0.78);
+      wheelR = buildDriveWheel( 0.78);
+
+      /* ——— 前置万向轮：小轮 + 拨叉，会跟着转向轻微摆动 ——— */
+      casterPivot = new THREE.Group();
+      casterPivot.position.set(0, 0.38, 1.3);
+      car.add(casterPivot);
+
+      const forkGeo = new THREE.BoxGeometry(0.09, 0.3, 0.09);
+      const forkMat = new THREE.MeshStandardMaterial({
+        color: 0x2a3d4a, metalness: 0.7, roughness: 0.4,
+        emissive: 0x0a3b4a, emissiveIntensity: 0.9
+      });
+      for (let f = -1; f <= 1; f += 2) {
+        const fork = new THREE.Mesh(forkGeo, forkMat);
+        fork.position.set(f * 0.1, -0.1, 0);
+        casterPivot.add(fork);
+      }
+
+      const casterGeo = new THREE.CylinderGeometry(0.18, 0.18, 0.14, 20);
+      casterGeo.rotateZ(Math.PI / 2);
+      casterWheel = new THREE.Mesh(casterGeo, new THREE.MeshStandardMaterial({
+        color: 0x26343f, metalness: 0.5, roughness: 0.6,
+        emissive: 0x0d4d5e, emissiveIntensity: 1.4
+      }));
+      casterWheel.position.set(0, -0.18, 0);          // 中心落在 y=0.18 ≈ 半径 → 贴地
+      /* 十字标记，让万向轮也在「转」这件事上看得见 */
+      const casterBar = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.045, 0.28), hubMat);
+      casterWheel.add(casterBar);
+      casterPivot.add(casterWheel);
+
+      scene.add(car);
+      showModelFallbackRemove();
+
+      /* ——— 渲染循环：所有物理反馈都在这里插值完成，不依赖任何动画库 ——— */
+      let lastT = performance.now();
+      (function animate() {
+        requestAnimationFrame(animate);
+
+        /* 帧间隔：夹上限，切后台回来时不会一帧跳太远 */
+        const nowT = performance.now();
+        let dt = (nowT - lastT) / 1000;
+        lastT = nowT;
+        if (!(dt > 0)) dt = 1 / 60;
+        if (dt > 0.05) dt = 0.05;
+
+        /* 画布尺寸自适应 */
+        const wpx = modelBox.clientWidth;
+        const hpx = modelBox.clientHeight;
+        if (wpx && hpx && (wpx !== lastW || hpx !== lastH)) {
+          lastW = wpx;
+          lastH = hpx;
+          renderer.setSize(wpx, hpx, false);
+          camera.aspect = wpx / hpx;
+          camera.updateProjectionMatrix();
+        }
+
+        const pwmL = clamp(Number(state.pwm[0]) || 0, 0, 100);
+        const pwmR = clamp(Number(state.pwm[1]) || 0, 0, 100);
+        const dirSign = state.drive === 'backward' ? -1 : 1;   // 后退时轮子反转
+
+        /* ① 驱动轮物理转动：左右各转各的，角速度 = PWM% × WHEEL_MAX_SPIN */
+        const tgtL = (pwmL / 100) * WHEEL_MAX_SPIN * dirSign;
+        const tgtR = (pwmR / 100) * WHEEL_MAX_SPIN * dirSign;
+        phys.spinL += (tgtL - phys.spinL) * Math.min(1, dt * 9);   // 缓动，避免转速突跳
+        phys.spinR += (tgtR - phys.spinR) * Math.min(1, dt * 9);
+        if (wheelL) wheelL.rotation.x += phys.spinL * dt;
+        if (wheelR) wheelR.rotation.x += phys.spinR * dt;
+
+        /* ② 差速转向（Yaw）：左右 PWM 不等 → 车身偏航；差速消失后慢慢回正 */
+        const diff = (pwmL - pwmR) / 100;
+        phys.yaw += diff * YAW_GAIN * dirSign * dt;
+        phys.yaw += (0 - phys.yaw) * Math.min(1, YAW_RESTORE * dt);
+        phys.yaw = clamp(phys.yaw, -0.42, 0.42);       // 最多约 24°，只是"轻微偏航"
+        car.rotation.y = phys.yaw;
+        car.rotation.z = -phys.yaw * 0.16;             // 压弯时的轻微侧倾
+
+        /* 万向轮：转向时反向拖曳（像真的脚轮），并跟着平均轮速滚动 */
+        if (casterPivot) {
+          const tgtCaster = clamp(-phys.yaw * 2.2, -0.55, 0.55);
+          casterPivot.rotation.y += (tgtCaster - casterPivot.rotation.y) * Math.min(1, dt * 6);
+        }
+        if (casterWheel) {
+          const avgSpin = (phys.spinL + phys.spinR) * 0.5;
+          casterWheel.rotation.x += avgSpin * (0.42 / 0.18) * dt;   // v/r：小轮转得更快
+        }
+
+        /* ③ 加速抬头 / 刹车点头：弹簧阻尼系统，PWM 变化率就是激励源 */
+        const avgPwm = (pwmL + pwmR) / 2;
+        phys.smoothPwm += (avgPwm - phys.smoothPwm) * Math.min(1, dt * 10);
+        const accelRate = (avgPwm - phys.smoothPwm) * 10;          // 近似 %/s
+
+        /* 目标俯仰：加速（accelRate > 0）→ 负值 = 抬头；减速 → 正值 = 点头 */
+        const pitchTarget = clamp(-accelRate * 0.0024, -0.085, 0.085);
+
+        /* 急停：PWM 从较高值直接掉到 0，额外补一记向前的惯性冲量 */
+        if (phys.prevRaw > 22 && avgPwm < 2 && !phys.brakeFired) {
+          phys.pitchVel += 1.2;
+          phys.brakeFired = true;
+        }
+        if (avgPwm > 8) phys.brakeFired = false;
+
+        phys.pitchVel += ((pitchTarget - phys.pitch) * PITCH_STIFF - PITCH_DAMP * phys.pitchVel) * dt;
+        phys.pitch += phys.pitchVel * dt;
+        phys.pitch = clamp(phys.pitch, -0.12, 0.16);
+        car.rotation.x = phys.pitch;
+
+        /* ④ 情绪呼吸感：Speaking / happy / excited 时整车上浮下沉 */
+        const st = String(state.status || '').toLowerCase();
+        const em = String(state.emotion || '').toLowerCase();
+        const breatheOn = (st === 'speaking' || em === 'happy' || em === 'excited') ? 1 : 0;
+        phys.breathe += (breatheOn - phys.breathe) * Math.min(1, dt * 1.8);
+        phys.t += dt;
+        carPivot.position.y = 0.04 + Math.sin(phys.t * 2.45) * 0.026 * phys.breathe;
+
+        phys.prevRaw = avgPwm;
+        renderer.render(scene, camera);
+      })();
+
+    } catch (err) {
+      showModelFallback('3D 初始化失败：' + err.message + '<br>其余功能不受影响');
+    }
+  }
+
+  function showModelFallback(html) {
+    if (!modelBox) return;
+    if (modelBox.querySelector('.model-fallback')) return;
+    const tip = document.createElement('div');
+    tip.className = 'model-fallback';
+    tip.innerHTML = html;
+    modelBox.appendChild(tip);
+  }
+
+  function showModelFallbackRemove() {
+    if (!modelBox) return;
+    const old = modelBox.querySelector('.model-fallback');
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+  }
+
+  /* 等 Three.js 到位再初始化（主 CDN 失败时给备用源一点时间） */
+  function boot3D() {
+    if (typeof THREE !== 'undefined') {
+      init3D();
+      return;
+    }
+    let waited = 0;
+    (function wait() {
+      if (typeof THREE !== 'undefined') {
+        init3D();
+        return;
+      }
+      if (waited >= THREE_WAIT_MS) {
+        showModelFallback('3D 模型库加载超时（可能是网络问题）<br>其余功能完全不受影响');
+        return;
+      }
+      waited += 200;
+      setTimeout(wait, 200);
+    })();
+  }
+
+  /* ===================== 17. 尺寸与生命周期 ===================== */
+  function resizeCharts() {
+    if (teleChart) teleChart.resize();
+    if (memChart) memChart.resize();
+    if (rssiChart) rssiChart.resize();
+  }
+
+  let resizeTimer = null;
+  window.addEventListener('resize', function () {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(resizeCharts, 120);
+  });
+
+  /* 顶部时钟 */
+  function tickClock() {
+    hdrTime.textContent = nowClock();
+  }
+  tickClock();
+  setInterval(tickClock, 1000);
+
+  /* 心跳看门狗：5 秒没有任何数据 → 判定断开并重连 */
+  setInterval(function () {
+    if (state.conn === 'disconnected') return;
+    if (!state.lastFrameAt) return;
+    if (Date.now() - state.lastFrameAt <= DATA_TIMEOUT) return;
+
+    setConn('disconnected');
+    appendSystemLog('WARNING', DATA_TIMEOUT / 1000 + ' 秒未收到数据，判定连接中断，' + (RECONNECT_DELAY / 1000) + ' 秒后重连…');
+    if (state.socket) {
+      const s = state.socket;
+      state.socket = null;
+      s.onopen = s.onmessage = s.onerror = s.onclose = null;
+      try { s.close(); } catch (e) { /* 忽略 */ }
+    }
+    scheduleReconnect();
+  }, 1000);
+
+  /* 等 ECharts 到位再初始化：主 CDN 失败时给备用源一点加载时间（最多 8 秒） */
+  function bootCharts() {
+    let waited = 0;
+    (function wait() {
+      if (typeof echarts !== 'undefined') {
+        initCharts();
+        return;
+      }
+      if (waited >= 8000) {
+        showChartError();
+        return;
+      }
+      waited += 150;
+      setTimeout(wait, 150);
+    })();
+  }
+
+  /* ===================== 18. 启动 ===================== */
+  bootCharts();
+  applyEmotion('neutral');
+  applyMode('sim');
+  setConn('connecting');
+
+  /* 控制台 1.0 新模块：每个都独立 try，任何一个出问题都不影响大屏本身 */
+  initGlobalEmotion();
+  initJoystick();
+  initChat();
+  initWarningModal();
+  setDrive('stop');
+  boot3D();
+
+  connectWS();
+
+})();
+</script>
+
+<!--
+  ==================================================================================
+  【部署说明 · 控制台 1.0】
+
+  1. 本文件保存为后端同目录下的  web/index.html （覆盖旧文件），刷新页面即为 控制台 1.0。
+  2. 后端没启动的话，先在项目目录运行： python app.py
+     （旧版后端叫 monitor_server.py；控制台 1.0 的后端入口是 app.py，别跑错文件）
+  3. 浏览器打开  http://127.0.0.1:8000/  就能看到控制终端；手机同 Wi-Fi 下用  http://电脑局域网IP:8000/  访问。
+  4. 接口用的是相对路径（/api/control、/api/chat、/ws），所以换 IP、换端口都不用改前端；
+     只有后端端口不是 8000 时，才改本文件 script 里的  const WS_PORT = 8000;  这一行。
+  5. 摇杆没反应先按 F12 → Network → Fetch/XHR，看 /api/control 的 Status 是不是 200、Response 里 ok 是不是 true
+     （400 = action 拼错，404 = 后端不是 控制台 1.0，见页首「小白必读」的 G 条）。
+  ==================================================================================
+-->
+<!-- ======================================================================
+     [控制台扩展] 速度调节 / 急停 / 键盘开车 / 大白话诊断
+     独立模块，不依赖上面那段脚本；整段删掉也不影响原有功能。
+     ====================================================================== -->
+<div class="ctldock" id="ctlDock">
+  <div class="ctldock-title">遥控面板<span>REMOTE</span></div>
+
+  <div class="ctl-row">
+    <span class="ctl-k">速度</span>
+    <input id="ctlSpeed" class="ctl-range" type="range" min="20" max="100" step="5" value="75">
+    <span class="ctl-v" id="ctlSpeedVal">75%</span>
+  </div>
+
+  <div class="ctl-presets">
+    <button class="ctl-p" type="button" data-s="45">慢</button>
+    <button class="ctl-p" type="button" data-s="65">中</button>
+    <button class="ctl-p" type="button" data-s="80">快</button>
+  </div>
+  <div class="ctl-warn" id="ctlWarn" hidden>⚠ 超过 80% 电流太大，车可能断电重启</div>
+
+  <button class="ctl-stop" id="ctlStop" type="button">急停 STOP</button>
+
+  <div class="ctl-key">键盘开车：<b>W A S D</b> / 方向键，<b>空格</b> 停车</div>
+  <div class="ctl-diag" id="ctlDiag">读取状态…</div>
+</div>
+
+<style>
+  .ctldock{
+    position:fixed; right:16px; bottom:184px; z-index:60;
+    width:216px; padding:10px 12px 11px;
+    border:1px solid rgba(0,229,255,.32); border-radius:6px;
+    background:linear-gradient(160deg, rgba(10,16,24,.96), rgba(6,9,15,.94));
+    box-shadow:0 0 24px rgba(0,229,255,.16), 0 0 0 1px rgba(0,0,0,.6) inset;
+    font-family:ui-monospace, Consolas, monospace; color:#c6d8e8; font-size:11px;
+    box-sizing:border-box;
+  }
+  .ctldock-title{
+    display:flex; justify-content:space-between; align-items:baseline;
+    font-size:11px; font-weight:700; letter-spacing:1.6px; color:#00e5ff;
+    text-shadow:0 0 12px rgba(0,229,255,.45); margin-bottom:8px;
+  }
+  .ctldock-title span{ font-size:9px; font-weight:400; color:#6f8296; letter-spacing:1.2px; }
+  .ctl-row{ display:flex; align-items:center; gap:7px; margin-bottom:7px; }
+  .ctl-k{ flex:0 0 auto; color:#8fa4b8; font-size:10px; }
+  .ctl-range{
+    flex:1 1 auto; min-width:0; height:3px; appearance:none; -webkit-appearance:none;
+    background:linear-gradient(90deg,#00e5ff,#a855f7); border-radius:3px; outline:none;
+  }
+  .ctl-range::-webkit-slider-thumb{
+    -webkit-appearance:none; width:13px; height:13px; border-radius:50%;
+    background:#eaf6ff; border:2px solid #00e5ff; box-shadow:0 0 10px rgba(0,229,255,.8); cursor:pointer;
+  }
+  .ctl-v{ flex:0 0 38px; text-align:right; color:#00e5ff; font-weight:700; }
+  .ctl-presets{ display:flex; gap:6px; margin-bottom:6px; }
+  .ctl-p{
+    flex:1 1 0; padding:3px 0; font-family:inherit; font-size:10px; cursor:pointer;
+    color:#9db0c2; background:rgba(0,229,255,.06);
+    border:1px solid rgba(0,229,255,.25); border-radius:3px;
+  }
+  .ctl-p:hover{ color:#fff; background:rgba(0,229,255,.18); }
+  .ctl-warn{ font-size:9.5px; color:#ffcc33; line-height:1.4; margin-bottom:6px; }
+  .ctl-stop{
+    width:100%; padding:7px 0; margin-bottom:7px; cursor:pointer;
+    font-family:inherit; font-size:12px; font-weight:800; letter-spacing:2px;
+    color:#ffd9e0; background:rgba(255,45,85,.14);
+    border:1px solid rgba(255,45,85,.55); border-radius:4px;
+    box-shadow:0 0 14px rgba(255,45,85,.18); transition:background .15s, box-shadow .15s;
+  }
+  .ctl-stop:hover{ background:rgba(255,45,85,.3); box-shadow:0 0 24px rgba(255,45,85,.5); }
+  .ctl-stop:active{ transform:translateY(1px); }
+  .ctl-stop.flash{ background:rgba(255,45,85,.55); }
+  .ctl-key{ font-size:9.5px; color:#6f8296; line-height:1.5; margin-bottom:6px; }
+  .ctl-key b{ color:#9db0c2; font-weight:700; }
+  .ctl-diag{
+    font-size:10px; line-height:1.5; color:#9db0c2;
+    padding-top:6px; border-top:1px dashed rgba(255,255,255,.1);
+  }
+  .ctl-diag b{ color:#22ff88; font-weight:700; }
+  .ctl-diag .bad{ color:#ff2d55; }
+  @media (max-width:900px){
+    .ctldock{ width:158px; right:10px; bottom:140px; padding:8px 9px 9px; font-size:10px; }
+    .ctl-key{ display:none; }
+  }
+</style>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var slider = $('ctlSpeed'), speedVal = $('ctlSpeedVal'), warnEl = $('ctlWarn');
+  var stopBtn = $('ctlStop'), diagEl = $('ctlDiag');
+  var MAX_SAFE = 80;
+  var lastCmd = '';
+  var speedTimer = null;
+
+  function postJSON(url, data) {
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+  }
+
+  /* ---------- 速度：拖动实时显示，松手才落库（避免刷几十次请求） ---------- */
+  function paint(v) {
+    v = Math.max(20, Math.min(100, parseInt(v, 10) || 75));
+    speedVal.textContent = v + '%';
+    warnEl.hidden = v <= MAX_SAFE;
+    return v;
+  }
+
+  function commitSpeed(v) {
+    postJSON('/api/speed', { speed: v })
+      .then(function (r) { return r.json(); })
+      .then(function (d) { lastCmd = '速度 ' + d.speed + '%'; refreshDiag(); })
+      .catch(function () {});
+  }
+
+  slider.addEventListener('input', function () {
+    paint(slider.value);
+  });
+  slider.addEventListener('change', function () {
+    commitSpeed(paint(slider.value));
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('.ctl-p'), function (b) {
+    b.addEventListener('click', function () {
+      slider.value = b.getAttribute('data-s');
+      commitSpeed(paint(slider.value));
+    });
+  });
+
+  /* ---------- 急停 ---------- */
+  stopBtn.addEventListener('click', function () {
+    clearHold();
+    postJSON('/api/control', { action: 'stop' }).catch(function () {});
+    stopBtn.classList.add('flash');
+    setTimeout(function () { stopBtn.classList.remove('flash'); }, 260);
+    lastCmd = '急停';
+    refreshDiag();
+  });
+
+  /* ---------- 键盘开车（和摇杆同一套：按住续发、松手停、20 秒兜底） ---------- */
+  var KEYMAP = {
+    KeyW: 'forward', ArrowUp: 'forward',
+    KeyS: 'backward', ArrowDown: 'backward',
+    KeyA: 'left', ArrowLeft: 'left',
+    KeyD: 'right', ArrowRight: 'right'
+  };
+  var holdTimer = null, holdAction = null, holdDeadline = null;
+
+  function clearHold() {
+    if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+    if (holdDeadline) { clearTimeout(holdDeadline); holdDeadline = null; }
+    holdAction = null;
+  }
+
+  function send(action) {
+    postJSON('/api/control', { action: action })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (d) {
+        lastCmd = (d.cn || action) + (d.mode === 'serial' ? '（串口）' : d.mode === 'wifi' ? '（WiFi）' : '（模拟）');
+        refreshDiag();
+      })
+      .catch(function (e) {
+        lastCmd = '发送失败：' + e.message;
+        refreshDiag();
+      });
+  }
+
+  function press(action) {
+    clearHold();
+    holdAction = action;
+    send(action);
+    holdTimer = setInterval(function () { if (holdAction === action) send(action); }, 2000);
+    holdDeadline = setTimeout(function () {
+      if (holdAction) { clearHold(); send('stop'); }
+    }, 20000);
+  }
+
+  function release() {
+    if (!holdAction) return;
+    clearHold();
+    send('stop');
+  }
+
+  document.addEventListener('keydown', function (e) {
+    if (e.repeat) return;
+    var tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;   // 在输入框打字时别开车
+    if (e.code === 'Space') { e.preventDefault(); clearHold(); send('stop'); return; }
+    var a = KEYMAP[e.code];
+    if (!a) return;
+    e.preventDefault();
+    press(a);
+  });
+  document.addEventListener('keyup', function (e) {
+    if (KEYMAP[e.code]) release();
+  });
+  window.addEventListener('blur', release);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) release();
+  });
+
+  /* ---------- 大白话诊断行 ---------- */
+  function refreshDiag() {
+    fetch('/api/health')
+      .then(function (r) { return r.json(); })
+      .then(function (h) {
+        var head;
+        if (h.mode === 'serial') {
+          head = '<b>串口直连 ' + (h.serial_port || '') + '</b>';
+        } else if (h.mode === 'wifi') {
+          head = '<b>WiFi 无线 ' + (h.device_host || '') + '</b>';
+        } else {
+          head = '<b class="bad">车没连上</b> 现在动的是假数据';
+        }
+        diagEl.innerHTML = head + (lastCmd ? '<br>最后指令：' + lastCmd : '');
+      })
+      .catch(function () {
+        diagEl.innerHTML = '<b class="bad">后端没连上</b> 先运行 python app.py';
+      });
+  }
+
+  /* ---------- 初始化：读后端当前速度 ---------- */
+  fetch('/api/speed')
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      slider.value = d.speed;
+      paint(d.speed);
+    })
+    .catch(function () { paint(75); });
+
+  refreshDiag();
+  setInterval(refreshDiag, 3000);
+})();
+</script>
+
+<!-- ======================================================================
+     [扩展 2] 四灯自检 / 录制回放 / 电量条 / CSV 导出 / 声波可视化
+     全部由脚本自己创建 DOM，不改上面任何结构。整段删掉即回退。
+     ====================================================================== -->
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var post = function (u, d) {
+    return fetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: d ? JSON.stringify(d) : '{}' });
+  };
+
+  /* ---------------- 样式 ---------------- */
+  var css = [
+    '.selfcheck{display:flex;align-items:center;gap:12px;flex:0 0 auto;margin-right:14px;}',
+    '.selfcheck .sc{display:inline-flex;align-items:center;gap:5px;font-size:10px;letter-spacing:.6px;color:#6f8296;font-family:ui-monospace,Consolas,monospace;}',
+    '.selfcheck .sc i{width:8px;height:8px;border-radius:50%;background:#3a4a5a;box-shadow:0 0 0 rgba(0,0,0,0);transition:all .25s;}',
+    '.selfcheck .sc.on{color:#c6d8e8;}',
+    '.selfcheck .sc.on i{background:#22ff88;box-shadow:0 0 10px rgba(34,255,136,.9);}',
+    '.selfcheck .sc.off i{background:#ff2d55;box-shadow:0 0 10px rgba(255,45,85,.9);}',
+    '.ctl-rec{display:flex;gap:5px;margin:7px 0 4px;}',
+    '.ctl-rb{flex:1 1 0;padding:4px 0;font-family:ui-monospace,Consolas,monospace;font-size:10px;cursor:pointer;',
+    '  color:#9db0c2;background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.25);border-radius:3px;}',
+    '.ctl-rb:hover{color:#fff;background:rgba(0,229,255,.2);}',
+    '.ctl-rb.rec-on{color:#ffd9e0;background:rgba(255,45,85,.25);border-color:rgba(255,45,85,.7);}',
+    '.ctl-rstate{font-size:9.5px;color:#6f8296;line-height:1.4;margin-bottom:6px;}',
+    '.ctl-battrow{margin:2px 0 6px;}',
+    '.batt{flex:1 1 auto;height:7px;border-radius:4px;background:rgba(255,255,255,.08);overflow:hidden;box-shadow:inset 0 0 6px rgba(0,0,0,.8);}',
+    '.batt i{display:block;height:100%;width:100%;border-radius:4px;background:linear-gradient(90deg,#22ff88,#00e5ff);transition:width .6s,background .6s;}',
+    '.batt.low i{background:linear-gradient(90deg,#ffcc33,#ff7500);}',
+    '.batt.crit i{background:linear-gradient(90deg,#ff2d55,#ff8098);}',
+    '.ctl-csv{width:100%;padding:5px 0;margin-bottom:7px;cursor:pointer;font-family:ui-monospace,Consolas,monospace;',
+    '  font-size:10px;letter-spacing:.6px;color:#a855f7;background:rgba(168,85,247,.1);',
+    '  border:1px solid rgba(168,85,247,.45);border-radius:3px;}',
+    '.ctl-csv:hover{background:rgba(168,85,247,.26);color:#fff;}',
+    '.wave{display:flex;align-items:flex-end;justify-content:center;gap:3px;height:34px;margin:0 4px 8px;overflow:hidden;}',
+    '.wave i{flex:1 1 0;min-width:2px;height:6px;border-radius:2px;',
+    '  background:linear-gradient(180deg,#a855f7,#00e5ff);box-shadow:0 0 8px rgba(0,229,255,.35);',
+    '  transition:height .08s linear;}'
+  ].join('\n');
+  var st = document.createElement('style');
+  st.textContent = css;
+  document.head.appendChild(st);
+
+  /* ---------------- 四灯自检 ---------------- */
+  var lights = {};
+  var scBox = document.createElement('div');
+  scBox.className = 'selfcheck';
+  [['backend', '后端'], ['serial', '串口'], ['wifi', 'WiFi'], ['device', '设备']].forEach(function (p) {
+    var s = document.createElement('span');
+    s.className = 'sc';
+    s.innerHTML = '<i></i>' + p[1];
+    lights[p[0]] = s;
+    scBox.appendChild(s);
+  });
+  var header = document.querySelector('.header');
+  var connBox = document.querySelector('.conn');
+  if (header) header.insertBefore(scBox, connBox || header.children[1] || null);
+
+  function paintLights(h) {
+    var L = h.lights || {};
+    Object.keys(lights).forEach(function (k) {
+      var on = !!L[k];
+      lights[k].classList.toggle('on', on);
+      lights[k].classList.toggle('off', !on);
+      lights[k].title = k === 'serial' ? (h.serial_port || '未连接')
+        : k === 'wifi' ? (h.device_host || '未连接') : k;
+    });
+  }
+
+  /* ---------------- 遥控面板追加：录制 / 电量 / CSV ---------------- */
+  var dock = $('ctlDock');
+  var recBar = document.createElement('div');
+  recBar.className = 'ctl-rec';
+  recBar.innerHTML =
+    '<button class="ctl-rb" type="button" id="ctlRec">● 录制</button>' +
+    '<button class="ctl-rb" type="button" id="ctlRecStop">■ 停</button>' +
+    '<button class="ctl-rb" type="button" id="ctlReplay">▶ 回放</button>';
+  var recState = document.createElement('div');
+  recState.className = 'ctl-rstate';
+  recState.id = 'ctlRecState';
+  recState.textContent = '还没录过动作';
+
+  var battRow = document.createElement('div');
+  battRow.className = 'ctl-row ctl-battrow';
+  battRow.innerHTML = '<span class="ctl-k">电量</span><div class="batt" id="ctlBatt"><i id="ctlBattFill"></i></div><span class="ctl-v" id="ctlBattVal">--</span>';
+
+  var csvBtn = document.createElement('button');
+  csvBtn.className = 'ctl-csv';
+  csvBtn.type = 'button';
+  csvBtn.id = 'ctlCsv';
+  csvBtn.textContent = '导出 CSV 数据';
+
+  if (dock) {
+    var keyTip = dock.querySelector('.ctl-key');
+    var diag = dock.querySelector('.ctl-diag');
+    var anchor = keyTip || diag;
+    [recBar, recState, battRow, csvBtn].forEach(function (el) { dock.insertBefore(el, anchor); });
+  }
+
+  /* 录制 / 回放 */
+  var recOn = false;
+  $('ctlRec').addEventListener('click', function () {
+    post('/api/record/start').then(function () {
+      recOn = true;
+      $('ctlRec').classList.add('rec-on');
+      recState.textContent = '● 录制中 0 条';
+    }).catch(function () { recState.textContent = '录制启动失败'; });
+  });
+  $('ctlRecStop').addEventListener('click', function () {
+    post('/api/record/stop').then(function (r) { return r.json(); }).then(function (d) {
+      recOn = false;
+      $('ctlRec').classList.remove('rec-on');
+      recState.textContent = d.count ? ('已录 ' + d.count + ' 条 / ' + d.duration + ' 秒') : '还没录过动作';
+    }).catch(function () { recState.textContent = '停止失败'; });
+  });
+  $('ctlReplay').addEventListener('click', function () {
+    recState.textContent = '回放中…';
+    post('/api/replay').then(function (r) { return r.json(); }).then(function (d) {
+      if (!d.ok) { recState.textContent = d.error || '回放失败'; return; }
+      recState.textContent = '回放 ' + d.count + ' 条动作…';
+      pulseWave(1);
+    }).catch(function () { recState.textContent = '回放失败'; });
+  });
+  csvBtn.addEventListener('click', function () {
+    window.location.href = '/api/export.csv';
+    pulseWave(0.8);
+  });
+
+  /* ---------------- 电量条 ---------------- */
+  function paintBattery(b) {
+    if (!b || typeof b.percent !== 'number') return;
+    var fill = $('ctlBattFill'), box = $('ctlBatt'), val = $('ctlBattVal');
+    if (!fill) return;
+    fill.style.width = Math.max(0, Math.min(100, b.percent)) + '%';
+    box.classList.toggle('low', b.percent <= 40 && b.percent > 15);
+    box.classList.toggle('crit', b.percent <= 15);
+    var min = b.minutes_left || 0;
+    val.textContent = Math.round(b.percent) + '%';
+    val.title = '放电约 ' + b.drain_ma + 'mA，预计还能跑 ' + Math.round(min) + ' 分钟（按 ' + b.capacity_mah + 'mAh 估算）';
+  }
+
+  /* ---------------- 声波可视化 ---------------- */
+  var wave = document.createElement('div');
+  wave.className = 'wave';
+  wave.id = 'wave';
+  var BARS = 28, bars = [];
+  for (var i = 0; i < BARS; i++) {
+    var b = document.createElement('i');
+    wave.appendChild(b);
+    bars.push(b);
+  }
+  var chatForm = $('chatForm');
+  if (chatForm && chatForm.parentNode) chatForm.parentNode.insertBefore(wave, chatForm);
+
+  var amp = 0.1, phase = 0;
+  function pulseWave(v) { amp = Math.max(amp, v); }
+
+  function loop() {
+    phase += 0.09;
+    for (var k = 0; k < BARS; k++) {
+      var base = 0.5 + 0.5 * Math.sin(phase + k * 0.55);
+      var noise = Math.random() * 0.25;
+      var h = 5 + (base * 0.75 + noise) * amp * 28;
+      bars[k].style.height = Math.min(32, h).toFixed(1) + 'px';
+    }
+    amp = Math.max(0.22, amp * 0.94);
+    requestAnimationFrame(loop);
+  }
+  loop();
+
+  /* 收到 AI 回复 / 指令回执 → 声波跳一下（自己开一条 WS，不影响主页逻辑） */
+  try {
+    var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+    var wsc = new WebSocket(proto + location.host + '/ws');
+    wsc.onmessage = function (ev) {
+      try {
+        var m = JSON.parse(ev.data);
+        if (m.type === 'chat') pulseWave(m.role === 'assistant' ? 1 : 0.55);
+        else if (m.type === 'ack') pulseWave(0.7);
+      } catch (e) { /* 非 JSON 帧忽略 */ }
+    };
+  } catch (e) { /* WS 失败不影响其它功能 */ }
+
+  /* ---------------- 统一轮询：四灯 + 电量 + 录制状态 ---------------- */
+  function refresh() {
+    fetch('/api/health').then(function (r) { return r.json(); }).then(function (h) {
+      paintLights(h);
+      paintBattery(h.battery);
+      if (h.playing) recState.textContent = '回放中…';
+      else if (h.recording) {
+        recState.textContent = '● 录制中 ' + h.recorded + ' 条';
+        $('ctlRec').classList.add('rec-on');
+      } else if (recOn) {
+        recOn = false;
+        $('ctlRec').classList.remove('rec-on');
+      } else if (/回放/.test(recState.textContent)) {
+        recState.textContent = '回放完成';
+      }
+    }).catch(function () {
+      Object.keys(lights).forEach(function (k) {
+        lights[k].classList.remove('on');
+        lights[k].classList.add('off');
+      });
+    });
+  }
+  refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+
+</body>
+</html>

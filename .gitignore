@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 运行时状态（每个人的设备/IP/电量都不一样，不该进版本库）
+device.json
+battery.json
+monitor-*.log
+
+# 导出的遥测数据（体积大且是运行产物）
+data_analysis/raw/
+data_analysis/*.csv
+!data_analysis/sample_telemetry.csv
+data_analysis/*.png
+!data_analysis/robot_telemetry_report.png
+
+# 固件构建产物
+build/
+sdkconfig.old
+*.bin
+*.elf
+*.map
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ===== 不进版本库的大件 / 私有素材 =====
+# 语音素材（152MB，且含个人声纹，开源绝不包含）
+克隆音素材/
+音色对比/
+试听/
+语音自检/
+大肥鱼的记忆mod/
+
+# 固件二进制备份（源码在 固件源码快照里，bin 属于产物）
+固件备份-2026-11-20/
+
+# 第三方仓库 / 工具产物
+dsh-flash-presets-main/
+dsh-image-gen/
+easyeda-agent-connector.eext
+*.eext
+
+# 旧的构建 profile 备份
+build/
+
+# 空目录占位
+素材/
+工具/

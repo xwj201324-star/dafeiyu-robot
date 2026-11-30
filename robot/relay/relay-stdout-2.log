@@ -1,0 +1,11 @@
+中继起来了：
+  本机测试  http://127.0.0.1:8765/
+  手机打开  http://192.168.1.199:8765/?token=2t94lzw738a5   (WLAN)
+  语音目录  C:\Users\Ayan\.dsh\plugins-data\aurabot\voice-cache  |  C:\Users\Ayan\.dsh\plugins-data\aurabot\modules-data\tts-api\out  |  C:\Users\Ayan\.dsh\plugins-data\aurabot\modules-data\tts-api\voices  |  C:\Users\Ayan\.dsh\plugins-data\aurabot\modules-data\robot\filler
+  口令      已开启
+[relay] TCP 接入 127.0.0.1:59581
+[xz] 垫场句就绪 4 条
+  上游      http://127.0.0.1:62116/aurabot/api/ext/robot
+[xz] 预合成回复就绪 back:2 cmdMode:1 dark:1 fwd:2 lampOff:1 lampOn:1 left:2 light:1 pardon:1 right:2 sleep:2 stop:2 talkMode:1 thinking:1 vol:2
+[xz] ASR 预热完成 6407 ms
+[relay] TCP 关闭 127.0.0.1:59581

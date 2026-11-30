@@ -6,6 +6,7 @@
 #include "settings.h"
 #include <ctime>
 #include <esp_random.h>
+#include <esp_wifi.h>
 #include <initializer_list>
 #include <string>
 
@@ -1773,21 +1774,48 @@ constexpr uint32_t kLedRedHi = 0xFF3B3B;
 }  // namespace
 
 void LcdDisplay::BuildLedMirror() {
+    // 屏幕最上面两端排三个灯，不去占表情区域：
+    //   左端 x=10  红常亮   = 电源（板子在跑，固件推断，非物理红灯照抄）
+    //   右端 x=-28 绿/灰    = 网络（WiFi 连上=绿，没连=灰）
+    //   右端 x=-10 跟随板载 = 固件控制的 WS2812(GPIO48) 真实颜色与闪烁
+    // 注意：板上的红色/蓝色常亮灯是硬连线，固件读不到；这里只镜像能读到的信息，
+    //       颜色语义与物理灯区分开，避免"屏幕说常亮、板上在闪"的对不上。
+    const int top_y = 10;
+    const int dot_size = 9;
+
+    led_pwr_ = lv_obj_create(lv_screen_active());
+    led_net_ = lv_obj_create(lv_screen_active());
     led_dot_ = lv_obj_create(lv_screen_active());
-    lv_obj_remove_flag(led_dot_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_remove_flag(led_dot_, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(led_dot_, 12, 12);
-    lv_obj_set_style_radius(led_dot_, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(led_dot_, lv_color_hex(kLedBlue), 0);
-    lv_obj_set_style_bg_opa(led_dot_, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(led_dot_, 0, 0);
-    lv_obj_set_style_pad_all(led_dot_, 0, 0);
-    lv_obj_set_style_shadow_color(led_dot_, lv_color_hex(kLedBlue), 0);
-    lv_obj_set_style_shadow_width(led_dot_, 10, 0);
-    lv_obj_set_style_shadow_spread(led_dot_, 2, 0);
-    lv_obj_set_style_shadow_opa(led_dot_, LV_OPA_70, 0);
-    lv_obj_align(led_dot_, LV_ALIGN_TOP_RIGHT, -12, 12);
-    lv_obj_add_flag(led_dot_, LV_OBJ_FLAG_HIDDEN);
+
+    struct { lv_obj_t* dot; uint32_t color; int x; int size; bool corner; } cfg[3] = {
+        {led_pwr_, 0xB01020,  10, dot_size, false},   // 左端：电源
+        {led_net_, 0x22C55E, -28, dot_size, false},   // 右端：网络
+        {led_dot_, kLedBlue, -10, 11, false},         // 右端：板载灯（稍大，主状态）
+    };
+
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t* dot = cfg[i].dot;
+        lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_size(dot, cfg[i].size, cfg[i].size);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(dot, lv_color_hex(cfg[i].color), 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(dot, 0, 0);
+        lv_obj_set_style_pad_all(dot, 0, 0);
+        lv_obj_set_style_shadow_color(dot, lv_color_hex(cfg[i].color), 0);
+        lv_obj_set_style_shadow_width(dot, 8, 0);
+        lv_obj_set_style_shadow_spread(dot, 2, 0);
+        lv_obj_set_style_shadow_opa(dot, LV_OPA_70, 0);
+        if (cfg[i].x >= 0) {
+            lv_obj_align(dot, LV_ALIGN_TOP_LEFT, cfg[i].x, top_y);
+        } else {
+            lv_obj_align(dot, LV_ALIGN_TOP_RIGHT, cfg[i].x, top_y);
+        }
+        if (i > 0) {
+            lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);   // 网络/状态灯先隐藏，等定时器点亮
+        }
+    }
     led_tick_ = 0;
     led_timer_ = lv_timer_create(LedMirrorTimerCb, 120, this);
 }
@@ -1796,9 +1824,26 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
     auto* self = static_cast<LcdDisplay*>(lv_timer_get_user_data(t));
     if (self == nullptr || self->led_dot_ == nullptr) return;
 
+    self->led_tick_++;
+
+    // ---- 中间：网络灯。每 16 拍（约 2 秒）查一次，避免频繁调用 ----
+    if (self->led_net_ != nullptr && (self->led_tick_ % 16) == 0) {
+        wifi_ap_record_t ap = {};
+        self->led_wifi_ok_ = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    }
+    if (self->led_net_ != nullptr) {
+        uint32_t nc = self->led_wifi_ok_ ? 0x22C55E : 0x3A3A3A;   // 绿 / 灰
+        lv_obj_set_style_bg_color(self->led_net_, lv_color_hex(nc), 0);
+        lv_obj_set_style_shadow_color(self->led_net_, lv_color_hex(nc), 0);
+        lv_obj_set_style_shadow_width(self->led_net_, self->led_wifi_ok_ ? 8 : 0, 0);
+        lv_obj_remove_flag(self->led_net_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    // ---- 下面：状态灯（跟随板载 WS2812）----
     auto& app = Application::GetInstance();
     uint32_t color = 0;
     int blink_period = 0;  // 0 = 常亮；n = 每 n 拍翻转一次
+    bool state_visible = true;
     switch (app.GetDeviceState()) {
         case kDeviceStateStarting:
             color = kLedBlue;
@@ -1809,8 +1854,8 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
             blink_period = 4;
             break;
         case kDeviceStateIdle:
-            lv_obj_add_flag(self->led_dot_, LV_OBJ_FLAG_HIDDEN);  // 待机=熄灭
-            return;
+            state_visible = false;          // 待机=熄灭（另外两个灯照常显示）
+            break;
         case kDeviceStateConnecting:
             color = kLedBlue;
             break;
@@ -1831,12 +1876,14 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
             blink_period = 4;
             break;
         default:
-            lv_obj_add_flag(self->led_dot_, LV_OBJ_FLAG_HIDDEN);
-            return;
+            state_visible = false;
+            break;
     }
 
-    self->led_tick_++;
-    if (blink_period > 0 && ((self->led_tick_ / blink_period) % 2) != 0) {
+    if (state_visible && blink_period > 0 && ((self->led_tick_ / blink_period) % 2) != 0) {
+        state_visible = false;              // 闪烁的暗半周期
+    }
+    if (!state_visible) {
         lv_obj_add_flag(self->led_dot_, LV_OBJ_FLAG_HIDDEN);
         return;
     }

@@ -61,9 +61,12 @@ protected:
     int hud_step_ = 0;
     void BuildHud();
     // 板载呼吸灯镜像（右上角小光点）
-    lv_obj_t* led_dot_ = nullptr;
+    lv_obj_t* led_dot_ = nullptr;      // 状态灯（跟随板载 WS2812）
+    lv_obj_t* led_net_ = nullptr;      // 网络灯（WiFi 是否连上）
+    lv_obj_t* led_pwr_ = nullptr;      // 电源灯（板子在跑）
     lv_timer_t* led_timer_ = nullptr;
     int led_tick_ = 0;
+    bool led_wifi_ok_ = false;         // 缓存的 WiFi 状态（每 2 秒刷新一次）
     void BuildLedMirror();
     static void LedMirrorTimerCb(lv_timer_t* t);
     void SetHudMode(int mode);

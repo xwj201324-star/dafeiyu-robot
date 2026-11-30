@@ -58,3 +58,6 @@ build/
 
 # 中继运行日志（运行时产物）
 robot/relay/*.log
+
+# 技能包生成物（由 tools/skill_pack.py 从 工程手册/ 生成，不进版本库）
+dist/

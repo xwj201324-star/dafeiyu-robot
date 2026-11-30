@@ -66,8 +66,26 @@
 
 ---
 
-## 五、和项目其它文档的关系
+## 五、打包成 DSH 技能（跨项目复用）
 
+本目录就是技能的**唯一源码**。`SKILL.md` 是技能入口（含 frontmatter、五条铁律、路由），
+四篇正文是它的随附资源。
+
+```powershell
+python tools/skill_pack.py build      # 只生成 dist/dfy-engineering-playbook/
+python tools/skill_pack.py verify     # 检查生成物完整、且与源码同步
+python tools/skill_pack.py install    # 生成 + 装进 ~/.dsh/profiles/<profile>/
+python tools/skill_pack.py uninstall  # 撤掉（package.json 从 .bak 恢复）
+```
+
+装好后任何会话里，只要碰上「掉电 / 连不上 / 改了没效果 / 文档和现实对不上」这类现场，
+这个技能就会被加载（技能名 `dfy-engineering-playbook`）。
+
+**规矩**：`dist/` 是生成物，不进 git、不要手改；改内容只改本目录里的 md，然后重新 build。
+
+---
+
+## 六、和项目其它文档的关系
 ```
 从这里开始.md   ← 入口
 ├── 项目总览.md      现在是什么样（真相）

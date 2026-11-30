@@ -175,6 +175,11 @@ def check_runtime_files():
 # ---------------------------------------------------------------- 7. 语法
 def check_syntax():
     targets = ["app.py", os.path.join("data_analysis", "analyze_telemetry.py")]
+    # tools/ 下的脚本也要编译（它们自己出语法错时，检查会连着一起崩）
+    tools_dir = os.path.join(ROOT, "tools")
+    if os.path.isdir(tools_dir):
+        targets += [os.path.join("tools", f) for f in sorted(os.listdir(tools_dir))
+                    if f.endswith(".py")]
     bad = []
     for rel in targets:
         path = os.path.join(ROOT, rel)

@@ -217,6 +217,35 @@ def check_md_links():
     return True, f"{count} 个文档内链全部有效"
 
 
+# ---------------------------------------------------------------- 9. 工程手册
+def check_handbook():
+    """经验条目必须四段齐全（现象/证据/结论/最后验证），否则等于没记"""
+    hb = os.path.join(ROOT, "工程手册")
+    if not os.path.isdir(hb):
+        return False, "找不到 工程手册/ 目录"
+    must = ["README.md", "01-取证式调试.md", "02-硬件与供电.md",
+            "03-文档与流程.md", "04-工具坑.md"]
+    lost = [f for f in must if not os.path.isfile(os.path.join(hb, f))]
+    if lost:
+        return False, "工程手册缺文件：" + ", ".join(lost)
+
+    fields = ("**现象", "**证据", "**结论", "**最后验证")
+    entries = 0
+    bad = []
+    for name in must[1:]:
+        text = read(os.path.join(hb, name))
+        parts = text.split("\n### ")
+        for block in parts[1:]:
+            title = block.splitlines()[0].strip()
+            entries += 1
+            miss = [f for f in fields if f not in block.split("\n## ")[0]]
+            if miss:
+                bad.append(f"{name}「{title[:12]}」缺 " + "/".join(m[2:] for m in miss))
+    if bad:
+        return False, "条目格式不全：" + "; ".join(bad[:4])
+    return True, f"{entries} 条经验全部四段齐全"
+
+
 # ---------------------------------------------------------------- 主流程
 CHECKS = [
     ("1 固件快照是否落后", check_firmware_snapshot),
@@ -227,6 +256,7 @@ CHECKS = [
     ("6 运行时文件未入库", check_runtime_files),
     ("7 Python 语法", check_syntax),
     ("8 文档内链有效", check_md_links),
+    ("9 工程手册条目格式", check_handbook),
 ]
 
 

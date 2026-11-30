@@ -1845,6 +1845,9 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
     int blink_period = 0;  // 0 = 常亮；n = 每 n 拍翻转一次
     bool state_visible = true;
     switch (app.GetDeviceState()) {
+        // 颜色约定（2026-11-30 调整）：
+        //   蓝 = 已连上（空闲/连接中/激活中）  红 = 在听  绿 = 在说
+        // 以前空闲是"熄灭"、激活是"绿闪"，会和聊天的绿撞色，现在统一用蓝。
         case kDeviceStateStarting:
             color = kLedBlue;
             blink_period = 1;
@@ -1854,10 +1857,11 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
             blink_period = 4;
             break;
         case kDeviceStateIdle:
-            state_visible = false;          // 待机=熄灭（另外两个灯照常显示）
+            color = kLedBlue;               // 空闲 = 蓝常亮（表示"连着、待命"）
             break;
         case kDeviceStateConnecting:
             color = kLedBlue;
+            blink_period = 1;               // 连接中 = 蓝快闪
             break;
         case kDeviceStateListening:
         case kDeviceStateAudioTesting:
@@ -1872,7 +1876,7 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
             blink_period = 1;
             break;
         case kDeviceStateActivating:
-            color = kLedGreen;
+            color = kLedBlue;               // 激活中 = 蓝慢闪（不要再和"在说"的绿撞）
             blink_period = 4;
             break;
         default:

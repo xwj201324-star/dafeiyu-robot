@@ -46,8 +46,29 @@ void DfyTelemetryJson(char* out, size_t len) {
             emotion = "happy";
             break;
         case kDeviceStateWifiConfiguring:
-            status = "Standby";
+            status = "WifiConfig";
             emotion = "sleepy";
+            break;
+        // 下面这些以前漏了，全落到 default 被误报成 Standby（2026-11-30 修）
+        case kDeviceStateStarting:
+            status = "Starting";
+            emotion = "sleepy";
+            break;
+        case kDeviceStateActivating:
+            status = "Activating";
+            emotion = "neutral";
+            break;
+        case kDeviceStateUpgrading:
+            status = "Upgrading";
+            emotion = "neutral";
+            break;
+        case kDeviceStateAudioTesting:
+            status = "AudioTest";
+            emotion = "neutral";
+            break;
+        case kDeviceStateFatalError:
+            status = "FatalError";
+            emotion = "sad";
             break;
         default:
             break;

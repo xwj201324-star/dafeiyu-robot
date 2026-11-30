@@ -18,6 +18,12 @@ import re
 import subprocess
 import sys
 
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
+
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ESP = r"D:\esp\xiaozhi-esp32"
 GIT = r"D:\esp\git\cmd\git.exe"
@@ -205,7 +211,7 @@ def check_md_links():
             count += 1
             p = (md.parent / target).resolve()
             if not p.exists():
-                bad.append(f"{md.relative_to(root)} → {target}")
+                bad.append(f"{md.relative_to(root)} -> {target}")
     if bad:
         return False, "文档链接失效：" + "; ".join(bad[:5])
     return True, f"{count} 个文档内链全部有效"

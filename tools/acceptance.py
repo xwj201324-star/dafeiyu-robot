@@ -13,6 +13,12 @@ from __future__ import annotations
 import subprocess
 import sys
 
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
+
+
 ROOT = r"D:\桌面文件\大肥鱼"
 GIT = r"D:\esp\git\cmd\git.exe"
 
@@ -20,7 +26,9 @@ GIT = r"D:\esp\git\cmd\git.exe"
 def git(*args: str) -> str:
     r = subprocess.run([GIT, "-C", ROOT, "-c", "core.quotepath=false", *args],
                        capture_output=True, text=True, encoding="utf-8", errors="ignore")
-    return r.stdout.strip()
+    # 只去掉尾部空白：git status 的第一行以空格开头（" M 路径"），
+    # 用 .strip() 会吃掉状态位的空格，导致路径少一个字符。
+    return r.stdout.rstrip()
 
 
 def changed_files(last: bool) -> list[str]:
@@ -52,7 +60,7 @@ def changed_files(last: bool) -> list[str]:
     return lines
 
 
-# 规则：命中文件 → 输出验收项
+# 规则：命中文件 -> 输出验收项
 def rule_backend(f):
     return f == "app.py"
 
@@ -91,14 +99,14 @@ RULES = [
         "Ctrl+F5 强刷（缓存会让你看到旧版）",
         "顶部四灯是否与实际一致（串口/WiFi/设备）",
         "摇杆按住能连续动、松手停",
-        "录制 → 回放 有状态反馈",
+        "录制 -> 回放 有状态反馈",
         "导出 CSV 能下载",
         "拉窄窗口看手机布局有没有溢出",
     ], "项目总览.md 第六节"),
     (rule_firmware, "固件", [
         "**必须重新编译并烧录**（只改源码不烧录 = 没生效）",
         "烧录前按掉电源模块（避免双供电）",
-        "烧完测：屏幕亮 → 轮子转 → 控制台能连上",
+        "烧完测：屏幕亮 -> 轮子转 -> 控制台能连上",
         "重新导出 .patch 到固件源码快照（check.py 第 1 项会查）",
     ], "复现指南.md B7"),
     (rule_wiring, "接线/引脚", [

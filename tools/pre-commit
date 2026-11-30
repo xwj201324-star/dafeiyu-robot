@@ -1,0 +1,9 @@
+#!/bin/sh
+# 提交前自动跑一致性检查（改代码不改文档 = 拦下来）
+cd "$(git rev-parse --show-toplevel)" || exit 1
+PY="D:/Aurabot/work/venv-monitor/Scripts/python.exe"
+if [ -x "$PY" ]; then
+  "$PY" tools/check.py || exit 1
+else
+  python tools/check.py || exit 1
+fi

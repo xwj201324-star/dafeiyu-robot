@@ -78,9 +78,9 @@ def check_pins():
     pins = dict(re.findall(r"#define\s+(\w+)\s+GPIO_NUM_(\d+|NC)", cfg))
 
     # 接线表是"引脚"的权威单一事实源（总览只做引用），所以只认接线表
-    wiring = read(os.path.join(ROOT, "接线表.md"))
+    wiring = read(os.path.join(ROOT, "硬件", "接线表.md"))
     if not wiring:
-        return False, "找不到 接线表.md"
+        return False, "找不到 硬件/接线表.md"
 
     want = [
         "MOTOR_L_IN1", "MOTOR_L_IN2", "MOTOR_R_IN1", "MOTOR_R_IN2",
@@ -183,6 +183,34 @@ def check_syntax():
     return True, f"{len(targets)} 个 Python 文件编译通过"
 
 
+# ---------------------------------------------------------------- 8. 文档内链
+def check_md_links():
+    """文档里写的相对链接必须真能打开（文件挪了位置最容易断）"""
+    from pathlib import Path
+    root = Path(ROOT)
+    bad = []
+    count = 0
+    skip_dirs = {"归档", ".git", "node_modules", "build"}
+    for md in root.rglob("*.md"):
+        if any(p in skip_dirs for p in md.parts):
+            continue
+        text = read(str(md))
+        for m in re.finditer(r"\[[^\]]*\]\(([^)\s]+)\)", text):
+            target = m.group(1).strip()
+            if target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            target = target.split("#")[0]
+            if not target:
+                continue
+            count += 1
+            p = (md.parent / target).resolve()
+            if not p.exists():
+                bad.append(f"{md.relative_to(root)} → {target}")
+    if bad:
+        return False, "文档链接失效：" + "; ".join(bad[:5])
+    return True, f"{count} 个文档内链全部有效"
+
+
 # ---------------------------------------------------------------- 主流程
 CHECKS = [
     ("1 固件快照是否落后", check_firmware_snapshot),
@@ -192,6 +220,7 @@ CHECKS = [
     ("5 API 路由已登记", check_api_routes),
     ("6 运行时文件未入库", check_runtime_files),
     ("7 Python 语法", check_syntax),
+    ("8 文档内链有效", check_md_links),
 ]
 
 

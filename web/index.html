@@ -3170,6 +3170,13 @@
     <span class="ctl-v" id="ctlSpeedVal">75%</span>
   </div>
 
+  <!-- 转向单独限速：原地转打滑就往下调，不用改代码 -->
+  <div class="ctl-row">
+    <span class="ctl-k">转向</span>
+    <input id="ctlTurn" class="ctl-range" type="range" min="20" max="100" step="5" value="45">
+    <span class="ctl-v" id="ctlTurnVal">45%</span>
+  </div>
+
   <div class="ctl-presets">
     <button class="ctl-p" type="button" data-s="45">慢</button>
     <button class="ctl-p" type="button" data-s="65">中</button>
@@ -3247,6 +3254,7 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var slider = $('ctlSpeed'), speedVal = $('ctlSpeedVal'), warnEl = $('ctlWarn');
+  var turnSlider = $('ctlTurn'), turnVal = $('ctlTurnVal');
   var stopBtn = $('ctlStop'), diagEl = $('ctlDiag');
   var MAX_SAFE = 80;
   var lastCmd = '';
@@ -3269,10 +3277,30 @@
   }
 
   function commitSpeed(v) {
-    postJSON('/api/speed', { speed: v })
+    var body = { speed: v };
+    if (turnSlider) body.turn = parseInt(turnSlider.value, 10) || 45;
+    postJSON('/api/speed', body)
       .then(function (r) { return r.json(); })
-      .then(function (d) { lastCmd = '速度 ' + d.speed + '%'; refreshDiag(); })
+      .then(function (d) { lastCmd = '速度 ' + d.speed + '% / 转向 ' + d.turn + '%'; refreshDiag(); })
       .catch(function () {});
+  }
+
+  /* 转向限速：拖动实时显示，松手才落库 */
+  if (turnSlider && turnVal) {
+    turnSlider.addEventListener('input', function () {
+      turnVal.textContent = turnSlider.value + '%';
+    });
+    turnSlider.addEventListener('change', function () {
+      turnVal.textContent = turnSlider.value + '%';
+      commitSpeed(parseInt(slider.value, 10) || 75);
+    });
+    // 首屏从后端同步一次，避免页面显示和后端实际不一致
+    fetch('/api/speed').then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.turn) {
+        turnSlider.value = d.turn;
+        turnVal.textContent = d.turn + '%';
+      }
+    }).catch(function () {});
   }
 
   slider.addEventListener('input', function () {

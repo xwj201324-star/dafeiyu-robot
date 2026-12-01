@@ -9,6 +9,7 @@ env/
 # 运行时状态（每个人的设备/IP/电量都不一样，不该进版本库）
 device.json
 battery.json
+auth.json
 monitor-*.log
 
 # 导出的遥测数据（体积大且是运行产物）

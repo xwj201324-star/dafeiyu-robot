@@ -2,8 +2,21 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>大肥鱼 · 控制台 Console 1.0</title>
+
+<!-- ===== PWA：手机「添加到主屏幕」后全屏打开，像 App =====
+     注意：局域网 http://192.168.x.x 不是「安全上下文」，Service Worker 注册不了，
+     所以这里只做「像 App」这一层（图标/全屏/主题色/启动画面），不做离线缓存。
+     离线壳也没意义：后端在电脑上，断网时界面再能打开也控制不了车。 -->
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="theme-color" content="#05060a" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="大肥鱼" />
+<link rel="apple-touch-icon" href="/icons/icon-192.png" />
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
 
 <!--
   ==================================================================================
@@ -3157,6 +3170,13 @@
     <span class="ctl-v" id="ctlSpeedVal">75%</span>
   </div>
 
+  <!-- 转向单独限速：原地转打滑就往下调，不用改代码 -->
+  <div class="ctl-row">
+    <span class="ctl-k">转向</span>
+    <input id="ctlTurn" class="ctl-range" type="range" min="20" max="100" step="5" value="45">
+    <span class="ctl-v" id="ctlTurnVal">45%</span>
+  </div>
+
   <div class="ctl-presets">
     <button class="ctl-p" type="button" data-s="45">慢</button>
     <button class="ctl-p" type="button" data-s="65">中</button>
@@ -3234,6 +3254,7 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var slider = $('ctlSpeed'), speedVal = $('ctlSpeedVal'), warnEl = $('ctlWarn');
+  var turnSlider = $('ctlTurn'), turnVal = $('ctlTurnVal');
   var stopBtn = $('ctlStop'), diagEl = $('ctlDiag');
   var MAX_SAFE = 80;
   var lastCmd = '';
@@ -3256,10 +3277,30 @@
   }
 
   function commitSpeed(v) {
-    postJSON('/api/speed', { speed: v })
+    var body = { speed: v };
+    if (turnSlider) body.turn = parseInt(turnSlider.value, 10) || 45;
+    postJSON('/api/speed', body)
       .then(function (r) { return r.json(); })
-      .then(function (d) { lastCmd = '速度 ' + d.speed + '%'; refreshDiag(); })
+      .then(function (d) { lastCmd = '速度 ' + d.speed + '% / 转向 ' + d.turn + '%'; refreshDiag(); })
       .catch(function () {});
+  }
+
+  /* 转向限速：拖动实时显示，松手才落库 */
+  if (turnSlider && turnVal) {
+    turnSlider.addEventListener('input', function () {
+      turnVal.textContent = turnSlider.value + '%';
+    });
+    turnSlider.addEventListener('change', function () {
+      turnVal.textContent = turnSlider.value + '%';
+      commitSpeed(parseInt(slider.value, 10) || 75);
+    });
+    // 首屏从后端同步一次，避免页面显示和后端实际不一致
+    fetch('/api/speed').then(function (r) { return r.json(); }).then(function (d) {
+      if (d && d.turn) {
+        turnSlider.value = d.turn;
+        turnVal.textContent = d.turn + '%';
+      }
+    }).catch(function () {});
   }
 
   slider.addEventListener('input', function () {
@@ -3589,6 +3630,388 @@
   }
   refresh();
   setInterval(refresh, 2000);
+})();
+</script>
+
+<!-- ======================================================================
+     [视觉打磨层 · Console 1.0]
+     只做视觉：追加样式 + 追加装饰 DOM，不改动上面任何一行脚本逻辑。
+     与既有模块的关系：全部为「覆盖式」样式（#id 选择器优先级更高），
+     原有 JS 仍在写 style.height / class / innerHTML，行为完全不变。
+     整段删掉即精确回退到打磨前的样子。
+     ====================================================================== -->
+<style id="polish-css">
+  /* ---------- 3.3 视觉一致性：圆角 / 描边透明度 / 外发光 统一 ---------- */
+  :root{
+    --panel-radius: 4px;
+    --panel-line:   rgba(0,229,255,.24);
+    --panel-halo:   rgba(0,229,255,.08);
+  }
+  .panel{
+    border-radius: var(--panel-radius);
+    border-color: var(--panel-line);
+    box-shadow:
+      0 0 22px var(--panel-halo),
+      0 0 0 1px rgba(0,0,0,.55) inset,
+      0 24px 60px -30px rgba(0,0,0,.9);
+    transition: border-color .2s ease, box-shadow .2s ease;
+  }
+  .panel-title{ transition: text-shadow .2s ease; }
+
+  /* 遥控面板 / 告警盒 与主面板对齐圆角（只改外观，不动其结构与脚本） */
+  #ctlDock{ border-radius: var(--panel-radius); border-color: var(--panel-line); }
+
+  /* ---------- 4 微交互：面板 hover 描边提亮 + 遥测标题发光 ---------- */
+  @media (hover:hover){
+    .panel:hover{
+      border-color: rgba(0,229,255,.42);
+      box-shadow:
+        0 0 30px rgba(0,229,255,.14),
+        0 0 0 1px rgba(0,0,0,.55) inset,
+        0 24px 60px -30px rgba(0,0,0,.9);
+    }
+    .area-chart:hover .panel-title{ text-shadow: 0 0 18px rgba(0,229,255,.85); }
+  }
+
+  /* ================= 2.1 声波条：竖立玻璃管 ---------------------------------
+     高度仍由原脚本每帧写  i.style.height(5~32px)，这里只叠视觉层：
+       · 每根条顶部 40% 白色高光（::before）
+       · 条底深色投影 + 内侧暗边（box-shadow inset）
+       · 整条外围呼吸光：强度由 --glow(0~1) 控制，只动 opacity
+       · 加 .hot 类 → 300ms 涨到最亮、600ms 回落
+     ------------------------------------------------------------------------- */
+  #wave{
+    --glow: .35;
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 3px;
+    height: 34px;
+    flex: 0 0 auto;               /* 父级是 flex 列，不加这句会被压扁，条子会溢出 */
+    width: 100%;
+    max-width: 560px;             /* 28 根条铺满 900px 会变成胖方块，限宽后才是「管」 */
+    align-self: center;
+    margin: 0 4px 0;
+    overflow: visible;            /* 覆盖 .wave 的 hidden，让倒影与外发光可见 */
+    box-shadow: 0 0 12px rgba(0,229,255,.16), 0 0 3px rgba(168,85,247,.22);
+    border-radius: 3px;
+  }
+  /* 外发光层：只用 opacity 呼吸，不触发 layout */
+  #wave::after{
+    content: "";
+    position: absolute;
+    inset: -5px;
+    border-radius: 6px;
+    pointer-events: none;
+    box-shadow: 0 0 22px rgba(0,229,255,.75), 0 0 10px rgba(168,85,247,.45);
+    opacity: var(--glow);
+    animation: waveIdle 3.4s ease-in-out infinite;
+  }
+  @keyframes waveIdle{
+    0%,100%{ opacity: var(--glow); }
+    50%    { opacity: calc(var(--glow) * 1.7); }
+  }
+  #wave.hot::after{ animation: waveHot .6s ease-out; }
+  @keyframes waveHot{
+    0%  { opacity: .35; }
+    50% { opacity: 1; }          /* 300ms 处达到最亮 */
+    100%{ opacity: .35; }
+  }
+
+  #wave i{
+    position: relative;
+    flex: 1 1 0;
+    min-width: 2px;
+    height: 6px;
+    border-radius: 2px 2px 1px 1px;
+    background: linear-gradient(180deg, #cdb6ff 0%, #a855f7 16%, #3fb8ff 62%, #00e5ff 100%);
+    box-shadow:
+      0 0 8px rgba(0,229,255,.32),
+      0 2px 5px -1px rgba(0,0,0,.85),
+      inset 0 -3px 5px -3px rgba(0,0,0,.95),
+      inset 0 1px 0 rgba(255,255,255,.16);
+    transition: height .08s linear;   /* 与原实现一致，控制权仍在 JS */
+  }
+  /* 顶部 40% 白色高光 = 玻璃管的高光边 */
+  #wave i::before{
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 40%;
+    border-radius: 2px 2px 0 0;
+    background: linear-gradient(180deg, rgba(255,255,255,.62), rgba(255,255,255,.10) 72%, rgba(255,255,255,0));
+    pointer-events: none;
+  }
+
+  /* ---------- 倒影：12px 高的镜像（只改 transform，不触发 layout） ----------
+     由下面的脚本克隆同数量的条，每帧读原条的 style.height（只读，不写原条），
+     用 transform: scaleY(h/32) 做镜像，12px 窗口裁切 + 渐变遮罩 + opacity .25 */
+  .wave-mirror{
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 3px;
+    height: 12px;
+    flex: 0 0 auto;
+    width: 100%;
+    max-width: 560px;
+    align-self: center;
+    margin: -1px 4px 8px;
+    overflow: hidden;
+    opacity: .25;
+    pointer-events: none;
+    -webkit-mask-image: linear-gradient(180deg, rgba(0,0,0,.95), rgba(0,0,0,0) 88%);
+    mask-image: linear-gradient(180deg, rgba(0,0,0,.95), rgba(0,0,0,0) 88%);
+  }
+  .wave-mirror i{
+    flex: 1 1 0;
+    min-width: 2px;
+    height: 32px;
+    border-radius: 2px;
+    background: linear-gradient(180deg, #00e5ff, #a855f7);
+    transform-origin: top center;
+    transform: scaleY(.1);
+    will-change: transform;
+  }
+
+  /* ================= 3.2 自检灯 hover 提示（深色小气泡，不用 title 属性） ================= */
+  .selfcheck .sc{ position: relative; }
+  .selfcheck .sc::after{
+    content: attr(data-tip);
+    position: absolute;
+    left: 50%;
+    top: calc(100% + 7px);
+    transform: translateX(-50%) translateY(-4px);
+    padding: 4px 9px;
+    border-radius: 3px;
+    border: 1px solid rgba(0,229,255,.35);
+    background: rgba(6,12,20,.97);
+    box-shadow: 0 8px 22px rgba(0,0,0,.7);
+    color: #c6d8e8;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 10px;
+    letter-spacing: .4px;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .16s ease, transform .16s ease;
+    z-index: 70;
+  }
+  .selfcheck .sc:hover::after{
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+
+  /* ================= 3.3 电量条：两端图标（纯 CSS 画，不用 emoji）+ 25% 刻度 ================= */
+  #ctlBatt{ position: relative; }
+  #ctlBatt::after{
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 4px;
+    pointer-events: none;
+    background-image: repeating-linear-gradient(90deg,
+      rgba(255,255,255,.30) 0 1px,
+      transparent 1px 25%);
+    opacity: .8;
+  }
+  .batt-ico{ flex: 0 0 auto; display: inline-block; }
+  .batt-bolt{
+    width: 7px; height: 12px;
+    background: linear-gradient(180deg, #22ff88, #00e5ff);
+    clip-path: polygon(58% 0, 10% 56%, 43% 56%, 33% 100%, 92% 40%, 54% 40%);
+    filter: drop-shadow(0 0 4px rgba(0,229,255,.75));
+  }
+  .batt-cap{
+    width: 4px; height: 9px;
+    border-radius: 1px;
+    background: linear-gradient(180deg, #00e5ff, #a855f7);
+    box-shadow: 0 0 6px rgba(0,229,255,.55);
+    opacity: .9;
+  }
+
+  /* ================= 2.2 手机端遥控面板：折叠头（默认收起，仅窄屏生效） ================= */
+  .dock-toggle{
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 0;
+    margin: 0;
+    background: none;
+    border: 0;
+    cursor: pointer;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.6px;
+    color: #00e5ff;
+    text-shadow: 0 0 12px rgba(0,229,255,.45);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .dock-toggle .caret{
+    width: 0; height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid currentColor;
+    transition: transform .2s ease;
+  }
+  #ctlDock:not(.dock-collapsed) .dock-toggle .caret{ transform: rotate(180deg); }
+
+  /* ================= 4 按钮微交互：1px 位移 + 发光增强（只动 transform / 阴影） ================= */
+  .btn, .ctl-p, .ctl-rb, .ctl-csv{
+    transition: transform .16s ease, background .18s ease, box-shadow .18s ease,
+                color .18s ease, border-color .18s ease;
+  }
+  @media (hover:hover){
+    .btn:hover, .ctl-p:hover, .ctl-rb:hover, .ctl-csv:hover{ transform: translateY(-1px); }
+    .ctl-p:hover, .ctl-rb:hover{ box-shadow: 0 0 12px rgba(0,229,255,.35); }
+    .ctl-csv:hover{ box-shadow: 0 0 14px rgba(168,85,247,.45); }
+  }
+  .btn:active, .btn-send:active, .ctl-p:active, .ctl-rb:active, .ctl-csv:active{
+    transform: translateY(1px);
+    box-shadow: none;
+  }
+
+  /* ================= 2 手机 / 窄屏适配 ================= */
+  @media (max-width:900px){
+    /* 声波：第 17 根以后由 CSS 隐藏，JS 创建逻辑一行不动 */
+    #wave i:nth-child(n+17),
+    .wave-mirror i:nth-child(n+17){ display: none; }
+    #wave{ gap: 2px; }
+    .wave-mirror{ gap: 2px; }
+
+    /* 顶部四灯：只留圆点，隐藏文字 */
+    .selfcheck{ gap: 8px; margin-right: 8px; }
+    .selfcheck .sc{ font-size: 0; gap: 0; }
+    .selfcheck .sc i{ width: 9px; height: 9px; }
+    .selfcheck .sc::after{ font-size: 10px; }   /* 气泡文字不跟着被隐藏 */
+
+    /* 遥控面板折叠：默认只露「遥控 ▾」一行 */
+    .dock-toggle{ display: flex; margin-bottom: 8px; }
+    /* 折叠头已经写了「遥控」，原标题行在窄屏隐藏，避免两行重复 */
+    #ctlDock .ctldock-title{ display: none; }
+    #ctlDock{ max-height: calc(100vh - 210px); overflow-y: auto; }
+    #ctlDock.dock-collapsed{ width: 118px; padding: 9px 12px; overflow: visible; }
+    #ctlDock.dock-collapsed > *:not(.dock-toggle){ display: none; }
+    #ctlDock.dock-collapsed .dock-toggle{ margin-bottom: 0; }
+
+    /* 日志可读性：原本给摇杆预留 128px，390px 屏下每行只剩 4~5 个字。
+       页面底部已留 132px 空白（滚到最底摇杆落在空白处），这里把预留收回，
+       摇杆改为悬浮覆盖，日志恢复 ~16 字/行。 */
+    .log-body{ padding-right: 16px; }
+  }
+</style>
+
+<script id="polish-js">
+/*
+  [视觉打磨层脚本] 只做三件事，全部是「读原有 DOM / 追加装饰」，不触碰原逻辑：
+    1) 把自检灯的 title 属性搬成 data-tip（需求要求 hover 提示不用 title）
+    2) 给 #wave 生成 12px 倒影，每帧只读原条 style.height，用 transform 镜像
+    3) 给电量条两端插入两个纯 CSS 图标；手机端给 #ctlDock 加折叠头
+  原脚本仍在正常写 height / class，这里从不写它们的值。
+*/
+(function () {
+  'use strict';
+
+  function $(id) { return document.getElementById(id); }
+  function ready(fn) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn);
+    else fn();
+  }
+
+  ready(function () {
+
+    /* ---------- 1) 自检灯：title → data-tip（气泡由 CSS 绘制） ---------- */
+    var scWrap = document.querySelector('.selfcheck');
+    if (scWrap) {
+      var syncTips = function () {
+        var items = scWrap.querySelectorAll('.sc');
+        for (var i = 0; i < items.length; i++) {
+          var t = items[i].getAttribute('title');
+          if (t) {
+            items[i].setAttribute('data-tip', t);
+            items[i].removeAttribute('title');
+          }
+        }
+      };
+      syncTips();
+      /* 原脚本每 2 秒会重新写 title，这里监听后立刻搬走，避免系统原生提示框 */
+      if (window.MutationObserver) {
+        new MutationObserver(syncTips).observe(scWrap, {
+          attributes: true, subtree: true, attributeFilter: ['title']
+        });
+      }
+    }
+
+    /* ---------- 2) 声波倒影：克隆 28 根条，transform 镜像 ---------- */
+    var wave = $('wave');
+    if (wave && !document.querySelector('.wave-mirror')) {
+      var bars = wave.querySelectorAll('i');
+      var mir = document.createElement('div');
+      mir.className = 'wave-mirror';
+      mir.setAttribute('aria-hidden', 'true');
+      for (var k = 0; k < bars.length; k++) mir.appendChild(document.createElement('i'));
+      if (wave.parentNode) wave.parentNode.insertBefore(mir, wave.nextSibling);
+
+      var mbars = mir.querySelectorAll('i');
+      (function syncMirror() {
+        for (var j = 0; j < mbars.length && j < bars.length; j++) {
+          var h = parseFloat(bars[j].style.height) || 6;   // 只读原条，不写
+          mbars[j].style.transform = 'scaleY(' + (Math.min(32, h) / 32).toFixed(3) + ')';
+        }
+        requestAnimationFrame(syncMirror);
+      })();
+    }
+
+    /* ---------- 3) 电量条两端图标（纯 CSS 图形，不是 emoji） ---------- */
+    var batt = $('ctlBatt');
+    if (batt && batt.parentNode && !document.querySelector('.batt-bolt')) {
+      var row = batt.parentNode;
+      var bolt = document.createElement('span');
+      bolt.className = 'batt-ico batt-bolt';
+      bolt.setAttribute('aria-hidden', 'true');
+      var cap = document.createElement('span');
+      cap.className = 'batt-ico batt-cap';
+      cap.setAttribute('aria-hidden', 'true');
+      row.insertBefore(bolt, batt);
+      row.insertBefore(cap, batt.nextSibling);
+    }
+
+    /* ---------- 4) 手机端遥控面板折叠 ---------- */
+    var dock = $('ctlDock');
+    if (dock && !dock.querySelector('.dock-toggle')) {
+      var tg = document.createElement('button');
+      tg.type = 'button';
+      tg.className = 'dock-toggle';
+      tg.setAttribute('aria-expanded', 'true');
+      tg.innerHTML = '<span>遥控</span><span class="caret"></span>';
+      dock.insertBefore(tg, dock.firstChild);
+
+      var mq = window.matchMedia('(max-width:900px)');
+      function syncCollapse() {
+        if (mq.matches) {
+          dock.classList.add('dock-collapsed');
+          tg.setAttribute('aria-expanded', 'false');
+        } else {
+          dock.classList.remove('dock-collapsed');
+          tg.setAttribute('aria-expanded', 'true');
+        }
+      }
+      syncCollapse();
+      tg.addEventListener('click', function () {
+        var collapsed = dock.classList.toggle('dock-collapsed');
+        tg.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      });
+      if (mq.addEventListener) mq.addEventListener('change', syncCollapse);
+      else if (mq.addListener) mq.addListener(syncCollapse);
+    }
+
+  });
 })();
 </script>
 

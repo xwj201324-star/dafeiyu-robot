@@ -18,6 +18,8 @@
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import http.client
 import json
 import logging
@@ -25,6 +27,7 @@ import math
 import os
 import random
 import re
+import secrets
 import socket
 import threading
 import time
@@ -35,7 +38,7 @@ from contextlib import asynccontextmanager
 
 import serial
 import serial.tools.list_ports
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1020,10 +1023,129 @@ app.add_middleware(
 )
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 访问密码 / 会话 —— 局域网里的"防手痒"，**不是安全边界**
+# ═══════════════════════════════════════════════════════════════════════════
+# 定位（写清楚，别以后误判）：页面是明文 HTTP，同网段抓包看得见密码。
+# 它挡的是「随手点开就乱开」，不是有心人。
+# **真实强度 100% 取决于「每个 /api/* 都验过 token」——漏一个接口就等于没做。**
+#
+# 角色规则：
+#   本机（127.0.0.1 / ::1） / 未启用密码  → owner，全程免登录
+#   其它 IP + 主人密码                    → owner（你在手机上也是全权限）
+#   其它 IP + 访客密码                    → guest（限速 40%，可被踢下线）
+AUTH_PASSWORD = ""             # 主人密码（空 = 整件事不启用，行为和以前一模一样）
+AUTH_GUEST_PASSWORD = ""       # 访客密码（空 = 不开放访客登录）
+GUEST_MAX_SPEED = 40           # 访客占空比上限（后端强制；前端只是提示，绕过界面也没用）
+
+_SESSIONS: dict = {}           # token -> {id, ip, role, since, last_seen, ua}
+_LOGIN_FAILS: dict = {}        # ip -> [失败时间戳]
+_PUBLIC_PATHS = {"/api/auth", "/api/login"}    # 登录界面必需，免鉴权
+_OWNER_ONLY = {"/api/kick", "/api/sessions"}   # 只有主人能碰
+_LOCAL_IPS = {"127.0.0.1", "::1"}
+
+# 密码的持久化位置：auth.json（放在项目根，**已在 .gitignore 里**，绝不进版本库）
+# 为什么用文件而不是命令行参数：看护脚本是用固定命令行拉起后端的，
+# 写在命令行里的密码活不过一次自动重启。
+AUTH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auth.json")
+
+
+def _load_auth_file() -> None:
+    global AUTH_PASSWORD, AUTH_GUEST_PASSWORD
+    if not os.path.isfile(AUTH_FILE):
+        return
+    try:
+        with open(AUTH_FILE, "r", encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+        AUTH_PASSWORD = str(cfg.get("owner") or "")
+        AUTH_GUEST_PASSWORD = str(cfg.get("guest") or "")
+        log.info("已从 auth.json 载入访问密码（主人%s / 访客%s）",
+                 "有" if AUTH_PASSWORD else "无", "有" if AUTH_GUEST_PASSWORD else "无")
+    except (OSError, ValueError) as e:
+        log.warning("auth.json 读取失败（%s），本次不启用密码", e)
+
+
+def auth_enabled() -> bool:
+    return bool(AUTH_PASSWORD or AUTH_GUEST_PASSWORD)
+
+
+def _hash(pw: str) -> str:
+    return hashlib.sha256(("dfy-cookie|" + pw).encode("utf-8")).hexdigest()
+
+
+def _same(a: str, b: str) -> bool:
+    return hmac.compare_digest(_hash(a), _hash(b))
+
+
+def _client_ip(obj) -> str:
+    try:
+        return (obj.client.host if obj.client else "") or ""
+    except Exception:
+        return ""
+
+
+def _token_of(obj) -> str:
+    """三种取法：header（前端约定）> cookie（登录时自动种下）> 查询参数（WebSocket 用）"""
+    try:
+        tok = obj.headers.get("x-dfy-token") or obj.cookies.get("dfy_sid")
+        if not tok and hasattr(obj, "query_params"):
+            tok = obj.query_params.get("token")
+        return tok or ""
+    except Exception:
+        return ""
+
+
+def _session_of(obj) -> dict | None:
+    tok = _token_of(obj)
+    s = _SESSIONS.get(tok) if tok else None
+    if s:
+        s["last_seen"] = time.strftime("%H:%M:%S")
+    return s
+
+
+def _role_of(obj) -> str:
+    """owner / guest / none"""
+    if not auth_enabled():
+        return "owner"
+    if _client_ip(obj) in _LOCAL_IPS:
+        return "owner"          # 坐在电脑前的人就是主人
+    s = _session_of(obj)
+    return s["role"] if s else "none"
+
+
+def _new_session(ip: str, role: str, ua: str = "") -> dict:
+    token = secrets.token_urlsafe(24)
+    s = {"id": token[:8], "token": token, "ip": ip, "role": role,
+         "since": time.strftime("%H:%M:%S"), "since_ts": time.time(),
+         "last_seen": time.strftime("%H:%M:%S"), "ua": ua[:60]}
+    _SESSIONS[token] = s
+    return s
+
+
+class LoginIn(BaseModel):
+    password: str | None = None
+
+
+class KickIn(BaseModel):
+    id: str = ""
+
+
+@app.middleware("http")
+async def auth_guard(request: Request, call_next):
+    path = request.url.path
+    request.state.role = _role_of(request)
+    if not auth_enabled() or not path.startswith("/api/") or path in _PUBLIC_PATHS:
+        return await call_next(request)
+    if request.state.role == "none":
+        return JSONResponse({"ok": False, "error": "需要登录", "need_login": True}, status_code=401)
+    if request.state.role == "guest" and path in _OWNER_ONLY:
+        return JSONResponse({"ok": False, "error": "访客无权访问"}, status_code=403)
+    return await call_next(request)
+
+
 class ControlIn(BaseModel):
     action: str = ""
     speed: int | None = None      # 可选：临时指定速度 0-100，不传就用 CONTROL_SPEED
-
 
 class SpeedIn(BaseModel):
     speed: int = 75
@@ -1176,8 +1298,11 @@ async def get_speed():
 
 
 @app.post("/api/speed")
-async def set_speed(body: SpeedIn):
+async def set_speed(body: SpeedIn, request: Request):
     global CONTROL_SPEED, TURN_SPEED
+    # 速度是全局设置（主人也在用），访客不许改 —— 它自己的上限在 /api/control 里另行压住
+    if getattr(request.state, "role", "owner") == "guest":
+        return JSONResponse({"ok": False, "error": "访客不能修改全局速度"}, status_code=403)
     CONTROL_SPEED = max(0, min(100, int(body.speed)))
     if body.turn is not None:
         TURN_SPEED = max(10, min(100, int(body.turn)))
@@ -1322,7 +1447,7 @@ async def list_exports():
 
 
 @app.post("/api/control")
-async def control(body: ControlIn):
+async def control(body: ControlIn, request: Request):
     action = (body.action or "").strip().lower()
     if action not in ACTIONS:
         log.warning("收到未知遥控指令：%r（已忽略）", action)
@@ -1335,14 +1460,21 @@ async def control(body: ControlIn):
     if isinstance(body.speed, int):
         speed = max(0, min(100, body.speed))
 
+    # 访客限速：**后端强制**。前端把滑条卡在 40 只是提示，绕过界面直接调接口也必须被压住
+    if getattr(request.state, "role", "owner") == "guest":
+        speed = min(speed, GUEST_MAX_SPEED)
+        if action in ("left", "right"):
+            speed = min(speed, TURN_SPEED, GUEST_MAX_SPEED)
+
     mode, via, sent = await apply_control(action, speed)
     return {"ok": True, "action": action, "cn": ACTIONS[action],
-            "mode": mode, "via": via, "serial_sent": sent}
+            "mode": mode, "via": via, "serial_sent": sent,
+            "speed": speed}      # 实际生效速度（访客会被压到 40），方便验证限速
 
 
 
 @app.post("/api/chat")
-async def chat(body: ChatIn):
+async def chat(body: ChatIn, request: Request):
     text = (body.text or body.message or "").strip()
     if not text:
         return JSONResponse({"ok": False, "error": "empty text"}, status_code=400)
@@ -1357,7 +1489,10 @@ async def chat(body: ChatIn):
     intent = detect_intent(text)
     acted = ""
     if intent:
-        mode, via, _sent = await apply_control(intent, CONTROL_SPEED, source="chat")
+        _sp = CONTROL_SPEED
+        if getattr(request.state, "role", "owner") == "guest":
+            _sp = min(_sp, GUEST_MAX_SPEED)      # 文字指令也不能绕过访客限速
+        mode, via, _sent = await apply_control(intent, _sp, source="chat")
         acted = intent
         log.info("聊天触发动作：%s（%s）", ACTIONS[intent], mode)
 
@@ -1379,6 +1514,10 @@ async def chat(body: ChatIn):
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    # 未登录不许订阅遥测（HTTP 中间件管不到 WebSocket，必须在这里单独把关）
+    if auth_enabled() and _role_of(ws) == "none":
+        await ws.close(code=4401, reason="需要登录")
+        return
     await ws.accept()
     HUB.clients.add(ws)
     peer = ws.client.host if ws.client else "?"
@@ -1400,6 +1539,81 @@ async def ws_endpoint(ws: WebSocket):
     finally:
         HUB.clients.discard(ws)
         log.info("前端已移除，当前在线 %d 个", len(HUB.clients))
+
+
+@app.get("/api/auth")
+async def auth_info(request: Request):
+    """登录层用它决定：要不要显示密码框 / 当前是什么角色"""
+    return {"ok": True, "required": auth_enabled(), "role": request.state.role,
+            "guest_max_speed": GUEST_MAX_SPEED}
+
+
+@app.post("/api/login")
+async def login(body: LoginIn, request: Request):
+    if not auth_enabled():
+        return {"ok": True, "token": "", "role": "owner"}
+
+    ip = _client_ip(request)
+    now = time.time()
+    fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < 60.0]
+    _LOGIN_FAILS[ip] = fails
+    if len(fails) >= 5:                      # 一分钟 5 次，挡住暴力猜
+        return JSONResponse({"ok": False, "error": "尝试过于频繁，请稍后再试"}, status_code=429)
+
+    pw = body.password or ""
+    role = ""
+    if AUTH_PASSWORD and _same(pw, AUTH_PASSWORD):
+        role = "owner"
+    elif AUTH_GUEST_PASSWORD and _same(pw, AUTH_GUEST_PASSWORD):
+        role = "guest"
+    if not role:
+        fails.append(now)
+        log.warning("登录失败：%s", ip)
+        return JSONResponse({"ok": False, "error": "密码错误"}, status_code=401)
+
+    _LOGIN_FAILS.pop(ip, None)
+    s = _new_session(ip, role, request.headers.get("user-agent", ""))
+    resp = JSONResponse({"ok": True, "token": s["token"], "role": role})
+    # 同时种 cookie：这样 WebSocket 握手也会自动带上 token，前端不用额外处理
+    resp.set_cookie("dfy_sid", s["token"], httponly=True, samesite="lax", max_age=12 * 3600)
+    log.info("登录成功：%s（%s）", ip, "主人" if role == "owner" else "访客")
+    return resp
+
+
+@app.post("/api/logout")
+async def logout(request: Request):
+    tok = _token_of(request)
+    if tok:
+        _SESSIONS.pop(tok, None)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("dfy_sid")
+    return resp
+
+
+@app.get("/api/sessions")
+async def list_sessions(request: Request):
+    me = _session_of(request)
+    out = []
+    for s in _SESSIONS.values():
+        out.append({"id": s["id"], "ip": s["ip"], "role": s["role"],
+                    "since": s["since"], "last_seen": s["last_seen"],
+                    "you": bool(me and s["token"] == me["token"])})
+    return {"ok": True, "sessions": out, "guest_max_speed": GUEST_MAX_SPEED}
+
+
+@app.post("/api/kick")
+async def kick(body: KickIn, request: Request):
+    """主人把某个访客踢下线：token 立刻失效，对方下一次请求就是 401"""
+    me = _session_of(request)
+    if me is not None and me["id"] == body.id:
+        return JSONResponse({"ok": False, "error": "不能踢自己"}, status_code=400)
+    victim = [t for t, s in _SESSIONS.items() if s["id"] == body.id]
+    if not victim:
+        return JSONResponse({"ok": False, "error": "会话不存在或已下线"}, status_code=404)
+    for t in victim:
+        _SESSIONS.pop(t, None)
+    log.info("已踢下线：%s", body.id)
+    return {"ok": True, "id": body.id}
 
 
 @app.get("/api/brownouts")
@@ -1447,8 +1661,23 @@ if __name__ == "__main__":
     ap.add_argument("--port", default=PORT_HINT, help="ESP32 串口号，默认 COM7")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--http-port", type=int, default=8000)
+    ap.add_argument("--password", default=os.environ.get("DFY_PASSWORD", ""),
+                    help="主人密码。设了才启用登录（手机/客人访问要输）；本机永远免登录")
+    ap.add_argument("--guest-password", default=os.environ.get("DFY_GUEST_PASSWORD", ""),
+                    help="访客密码。用它可以登录，但速度被限在 40%%、且可被主人踢下线")
     args = ap.parse_args()
     PORT_HINT = args.port
+    _load_auth_file()                       # 先读文件（看护重启后靠它）
+    if args.password:                       # 命令行显式给了就覆盖文件
+        AUTH_PASSWORD = args.password
+    if args.guest_password:
+        AUTH_GUEST_PASSWORD = args.guest_password
+    if auth_enabled():
+        log.info("访问密码已启用：主人密码%s，访客密码%s，访客限速 %d%%",
+                 "有" if AUTH_PASSWORD else "未设",
+                 "有" if AUTH_GUEST_PASSWORD else "未设", GUEST_MAX_SPEED)
+        if not AUTH_PASSWORD:
+            log.warning("只设了访客密码、没设主人密码 —— 手机上将没有全权限账号")
 
     import uvicorn
     HTTP_PORT = args.http_port

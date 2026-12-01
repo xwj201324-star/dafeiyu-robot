@@ -1275,6 +1275,608 @@
 </head>
 
 <body>
+<!-- ======================================================================
+     [访问密码层 · AUTH 1.0]  2026-12-01
+     作用：1) 接管 window.fetch，登录后自动给所有 /api 请求加 X-DFY-Token；
+           2) 按 GET /api/auth 的返回决定是否显示登录层（required=false 时零影响）；
+           3) 登录 / 退出 / 401 失效 → 回到登录层；
+           4) 非主人角色（guest / viewer）限速 40%，主人多一个「在线会话」入口。
+     安全边界：本层只是「防随手操作」，真正拦截靠后端返回的 token。
+     后端未实现 /api/auth（404 / 超时 / 连不上）时，一律按「未启用密码」处理。
+     整段删掉即精确回退（同时不再注入 X-DFY-Token）。
+     ====================================================================== -->
+<script id="auth-js">
+(function () {
+  'use strict';
+
+  var TOKEN_KEY = 'dfy_token';        // 只进 sessionStorage：关标签页即失效，不落 localStorage
+  var ROLE_KEY  = 'dfy_role';
+  var GUEST_CAP = 40;                 // 访客速度上限（%）
+  var PIN_KEY   = 'dfy_pin';          // 本次会话内「退出登录」的口令，仅用于防止共用设备的误操作
+
+  var rawFetch = window.fetch ? window.fetch.bind(window) : null;
+  if (!rawFetch) return;              // 极老浏览器：不接管，页面保持原样
+
+  /* ============ 运行时状态 ============ */
+  var AUTH = { required: false, role: 'none', token: null, ready: false, lost: false };
+  var releaseReady = null;
+  var ready = new Promise(function (res) { releaseReady = res; });
+
+  var gate = null, pwdEl = null, btnEl = null, errEl = null, subEl = null;
+
+  function ssGet(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+  function ssSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
+  function ssDel(k) { try { sessionStorage.removeItem(k); } catch (e) {} }
+
+  function isGuest() { return AUTH.role === 'guest' || AUTH.role === 'viewer'; }
+
+  /* ============ 1. 接管 fetch：登录前排队，登录后自动带 token ============ */
+  window.fetch = function (input, init) {
+    var url = '';
+    try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
+
+    /* 探测 / 登录接口自己不能排队，否则永远等不到结果 */
+    if (/\/api\/(auth|login)(\?|$)/.test(url)) return rawFetch(input, init);
+
+    return ready.then(function () {
+      /* 需要密码但还没登录：不发请求，直接回一个 401，调用方的 catch 会安静兜住 */
+      if (AUTH.required && !AUTH.token) {
+        return new Response(JSON.stringify({ ok: false, error: '未登录' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+
+      var opts = {};
+      if (init) {
+        for (var k in init) {
+          if (Object.prototype.hasOwnProperty.call(init, k)) opts[k] = init[k];
+        }
+      }
+      if (AUTH.required && AUTH.token) {
+        var h;
+        try { h = new Headers(opts.headers || (input && input.headers) || {}); }
+        catch (e) { h = new Headers(); }
+        h.set('X-DFY-Token', AUTH.token);
+        opts.headers = h;
+      }
+
+      return rawFetch(input, opts).then(function (res) {
+        if (res && res.status === 401 && AUTH.required) onLost();
+
+        /* 访客：把后端读回来的速度改写成不超过 40%，让界面上看到的和实际限制一致 */
+        if (isGuest() && /\/api\/speed(\?|$)/.test(url) && res && res.ok) {
+          return res.clone().json().then(function (d) {
+            if (d && typeof d.speed === 'number' && d.speed > GUEST_CAP) d.speed = GUEST_CAP;
+            return new Response(JSON.stringify(d), {
+              status: res.status,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }).catch(function () { return res; });
+        }
+        return res;
+      });
+    });
+  };
+
+  /* ============ 2. 样式（全部为新增选择器，不动原有任何规则） ============ */
+  function injectCss() {
+    if (document.getElementById('auth-css')) return;
+    var css = [
+      '/* ---- 登录层 ---- */',
+      'body.auth-blocked{overflow:hidden !important;}',
+      '.auth-gate{position:fixed;inset:0;z-index:9000;display:flex;align-items:center;justify-content:center;',
+      '  padding:calc(20px + env(safe-area-inset-top)) 20px calc(20px + env(safe-area-inset-bottom));',
+      '  background:radial-gradient(760px 460px at 50% -6%, rgba(0,229,255,.12), transparent 62%), #05060a;}',
+      '.auth-gate[hidden]{display:none;}',
+      '.auth-card{width:100%;max-width:336px;padding:24px 22px 16px;border:1px solid rgba(0,229,255,.30);border-radius:6px;',
+      '  background:linear-gradient(160deg, rgba(12,20,30,.98), rgba(6,9,15,.99));',
+      '  box-shadow:0 0 42px rgba(0,229,255,.13), 0 30px 80px -30px #000;}',
+      '.auth-kicker{font-size:9px;letter-spacing:3px;color:#6f8296;font-family:ui-monospace,Consolas,monospace;}',
+      '.auth-title{margin:7px 0 5px;font-size:20px;font-weight:800;letter-spacing:2.4px;color:#eaf6ff;',
+      '  text-shadow:0 0 20px rgba(0,229,255,.45);}',
+      '.auth-sub{font-size:11px;line-height:1.65;color:#8fa4b8;margin-bottom:16px;}',
+      '.auth-input{display:block;width:100%;min-height:44px;padding:0 12px;box-sizing:border-box;',
+      '  background:rgba(0,229,255,.05);border:1px solid rgba(0,229,255,.30);border-radius:4px;',
+      '  color:#eaf6ff;font-family:ui-monospace,Consolas,monospace;font-size:14px;letter-spacing:2px;outline:none;',
+      '  -webkit-appearance:none;appearance:none;}',
+      '.auth-input:focus{border-color:rgba(0,229,255,.85);box-shadow:0 0 0 2px rgba(0,229,255,.12), 0 0 18px rgba(0,229,255,.28);}',
+      '.auth-btn{display:block;width:100%;min-height:44px;margin-top:10px;cursor:pointer;',
+      '  font-family:inherit;font-size:13px;font-weight:800;letter-spacing:2px;color:#031018;',
+      '  background:linear-gradient(180deg,#7ff0ff,#00e5ff);border:0;border-radius:4px;',
+      '  box-shadow:0 0 20px rgba(0,229,255,.45);}',
+      '.auth-btn:disabled{opacity:.6;cursor:default;}',
+      '.auth-err{min-height:17px;margin-top:10px;font-size:11px;line-height:1.5;color:#ff2d55;}',
+      '.auth-note{margin-top:10px;padding-top:9px;border-top:1px dashed rgba(255,255,255,.08);',
+      '  font-size:10px;line-height:1.65;color:#5d6f80;}',
+      '/* ---- 页头角色条 ---- */',
+      '.auth-tags{display:flex;align-items:center;gap:6px;flex:0 0 auto;margin-left:4px;}',
+      '.auth-role{display:inline-flex;align-items:center;height:26px;padding:0 10px;border-radius:3px;',
+      '  font-family:ui-monospace,Consolas,monospace;font-size:10px;letter-spacing:1.2px;',
+      '  color:#22ff88;border:1px solid rgba(34,255,136,.45);background:rgba(34,255,136,.08);white-space:nowrap;}',
+      '.auth-role.is-guest{color:#ffcc33;border-color:rgba(255,204,51,.5);background:rgba(255,204,51,.08);}',
+      '.auth-chip{display:inline-flex;align-items:center;justify-content:center;height:26px;padding:0 9px;cursor:pointer;',
+      '  font-family:ui-monospace,Consolas,monospace;font-size:10px;letter-spacing:1px;color:#9db0c2;',
+      '  background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.28);border-radius:3px;}',
+      '.auth-chip:hover{color:#fff;background:rgba(0,229,255,.2);}',
+      '.auth-chip.auth-out{color:#8fa4b8;}',
+      '.auth-chip.auth-out:hover{color:#ffd9e0;border-color:rgba(255,45,85,.6);background:rgba(255,45,85,.16);}',
+      '/* ---- 访客限速提示 ---- */',
+      '.ctl-cap{display:block;margin:-2px 0 7px;font-size:9.5px;line-height:1.4;color:#ffcc33;letter-spacing:.4px;}',
+      '/* ---- 在线会话面板 ---- */',
+      '.sess-drawer{position:fixed;z-index:95;right:calc(16px + env(safe-area-inset-right));',
+      '  top:calc(56px + env(safe-area-inset-top));width:min(348px, calc(100vw - 32px));',
+      '  max-height:calc(100vh - 88px);overflow:auto;padding:12px 13px 12px;box-sizing:border-box;',
+      '  border:1px solid rgba(0,229,255,.30);border-radius:6px;',
+      '  background:linear-gradient(160deg, rgba(10,16,24,.985), rgba(6,9,15,.985));',
+      '  box-shadow:0 0 32px rgba(0,229,255,.16), 0 30px 80px -24px #000;',
+      '  font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#c6d8e8;}',
+      '.sess-drawer[hidden]{display:none;}',
+      '.sess-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;}',
+      '.sess-title{font-size:11px;font-weight:700;letter-spacing:1.8px;color:#00e5ff;text-shadow:0 0 12px rgba(0,229,255,.45);}',
+      '.sess-acts{display:flex;gap:6px;}',
+      '.sess-x{width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;',
+      '  color:#9db0c2;background:none;border:1px solid rgba(0,229,255,.28);border-radius:3px;font-size:13px;line-height:1;}',
+      '.sess-x:hover{color:#fff;background:rgba(0,229,255,.16);}',
+      '.sess-msg{min-height:15px;font-size:10px;line-height:1.5;color:#8fa4b8;margin:2px 0 6px;}',
+      '.sess-msg.bad{color:#ff2d55;}',
+      '.sess-row{padding:9px 0;border-top:1px dashed rgba(255,255,255,.09);}',
+      '.sess-r1{display:flex;align-items:center;gap:7px;flex-wrap:wrap;}',
+      '.sess-role{display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:2px;font-size:9.5px;letter-spacing:.8px;}',
+      '.sess-role.op{color:#22ff88;border:1px solid rgba(34,255,136,.45);background:rgba(34,255,136,.08);}',
+      '.sess-role.gu{color:#ffcc33;border:1px solid rgba(255,204,51,.45);background:rgba(255,204,51,.08);}',
+      '.sess-ip{flex:1 1 auto;min-width:0;color:#d7e6f2;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.sess-me{color:#00e5ff;font-size:9.5px;letter-spacing:1px;}',
+      '.sess-kick{flex:0 0 auto;height:26px;padding:0 9px;cursor:pointer;font-family:inherit;font-size:9.5px;letter-spacing:.6px;',
+      '  color:#ffd9e0;background:rgba(255,45,85,.14);border:1px solid rgba(255,45,85,.5);border-radius:3px;}',
+      '.sess-kick:hover{background:rgba(255,45,85,.32);color:#fff;}',
+      '.sess-kick:disabled{opacity:.45;cursor:default;}',
+      '.sess-r2{margin-top:5px;font-size:9.5px;line-height:1.55;color:#6f8296;}',
+      '.sess-empty{padding:14px 0;color:#6f8296;font-size:10.5px;}',
+      '@media (max-width:699px){',
+      '  .auth-role{height:30px;font-size:9.5px;padding:0 8px;}',
+      '  .auth-chip{height:30px;padding:0 8px;}',
+      '  .sess-drawer{left:calc(8px + env(safe-area-inset-left));right:calc(8px + env(safe-area-inset-right));',
+      '    top:auto;bottom:calc(8px + env(safe-area-inset-bottom));width:auto;max-height:72vh;}',
+      '  .sess-kick{height:34px;padding:0 12px;}',
+      '  .sess-x{width:34px;height:34px;}',
+      '}'
+    ].join('\n');
+    var st = document.createElement('style');
+    st.id = 'auth-css';
+    st.textContent = css;
+    document.head.appendChild(st);
+  }
+
+  /* ============ 3. 登录层 ============ */
+  function buildGate() {
+    if (gate) return;
+    injectCss();
+    gate = document.createElement('div');
+    gate.className = 'auth-gate';
+    gate.id = 'authGate';
+    gate.hidden = true;
+    gate.innerHTML =
+      '<div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="authTitle">' +
+        '<div class="auth-kicker">DFY · ACCESS CONTROL</div>' +
+        '<div class="auth-title" id="authTitle">访问验证</div>' +
+        '<div class="auth-sub" id="authSub">这台车已开启访问密码。验证后才能查看数据与遥控。</div>' +
+        '<form class="auth-form" id="authForm">' +
+          '<input class="auth-input" id="authPwd" type="password" autocomplete="current-password" ' +
+                 'placeholder="访问密码" aria-label="访问密码" />' +
+          '<button class="auth-btn" id="authBtn" type="submit">进入控制台</button>' +
+        '</form>' +
+        '<div class="auth-err" id="authErr" role="status" aria-live="polite"></div>' +
+        '<div class="auth-note">局域网内为明文传输，密码仅用于避免随手误操作，不构成安全边界。</div>' +
+      '</div>';
+    document.body.appendChild(gate);
+    pwdEl = gate.querySelector('#authPwd');
+    btnEl = gate.querySelector('#authBtn');
+    errEl = gate.querySelector('#authErr');
+    subEl = gate.querySelector('#authSub');
+    gate.querySelector('#authForm').addEventListener('submit', doLogin);
+  }
+
+  function setErr(m) { if (errEl) errEl.textContent = m || ''; }
+
+  function showGate(msg, sub) {
+    buildGate();
+    gate.hidden = false;
+    document.body.classList.add('auth-blocked');
+    setErr(msg || '');
+    if (subEl && sub) subEl.textContent = sub;
+    setTimeout(function () { try { pwdEl.focus(); } catch (e) {} }, 80);
+  }
+
+  function hideGate() {
+    if (gate) gate.hidden = true;
+    document.body.classList.remove('auth-blocked');
+  }
+
+  function doLogin(e) {
+    if (e) e.preventDefault();
+    var v = pwdEl ? pwdEl.value.trim() : '';
+    if (!v) { setErr('请输入密码'); return; }
+
+    btnEl.disabled = true;
+    btnEl.textContent = '验证中…';
+    setErr('');
+
+    rawFetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: v })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        return { status: r.status, d: d || {} };
+      });
+    }).then(function (res) {
+      var d = res.d;
+      if (res.status === 200 && d.ok === true && d.token) {
+        AUTH.required = true;
+        AUTH.token = String(d.token);
+        AUTH.role = d.role === 'guest' || d.role === 'viewer' ? 'guest' : 'operator';
+        AUTH.lost = false;
+        ssSet(TOKEN_KEY, AUTH.token);
+        ssSet(ROLE_KEY, AUTH.role);
+        if (pwdEl) pwdEl.value = '';
+        hideGate();
+        applyRole(AUTH.role);
+        if (!AUTH.ready) { AUTH.ready = true; releaseReady(); }
+      } else if (res.status === 429) {
+        setErr(d.error || '尝试过于频繁，请稍后再试');
+      } else if (res.status === 401) {
+        setErr(d.error || '密码错误');
+      } else {
+        setErr(d.error || ('登录失败（HTTP ' + res.status + '）'));
+      }
+    }).catch(function () {
+      setErr('连不上后端，先确认 python app.py 在运行');
+    }).then(function () {
+      btnEl.disabled = false;
+      btnEl.textContent = '进入控制台';
+    });
+  }
+
+  /* 401：token 失效 → 回到登录层（不弹 alert） */
+  function onLost() {
+    if (!AUTH.required || AUTH.lost) return;
+    AUTH.lost = true;
+    AUTH.token = null;
+    AUTH.role = 'none';
+    ssDel(TOKEN_KEY);
+    ssDel(ROLE_KEY);
+    var tags = document.getElementById('authTags');
+    if (tags && tags.parentNode) tags.parentNode.removeChild(tags);
+    document.body.classList.remove('is-guest', 'is-operator');
+    showGate('登录已失效，请重新登录', '会话已过期，重新输入密码即可继续。');
+  }
+
+  /* ============ 4. 角色落位 ============ */
+  function applyRole(role) {
+    AUTH.role = role || 'operator';
+    document.body.classList.toggle('is-guest', isGuest());
+    document.body.classList.toggle('is-operator', !isGuest());
+
+    var paint = function () {
+      paintTags();
+      if (isGuest()) applyGuest();
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', paint);
+    } else {
+      paint();
+    }
+    /* 录制按钮等是后面那段脚本动态建的，稍后再补一次，保证按钮尺寸与提示都落到位 */
+    setTimeout(paint, 700);
+  }
+
+  function paintTags() {
+    var host = document.querySelector('.header');
+    if (!host) return;
+    var tags = document.getElementById('authTags');
+    if (tags && tags.parentNode) tags.parentNode.removeChild(tags);
+
+    tags = document.createElement('div');
+    tags.className = 'auth-tags';
+    tags.id = 'authTags';
+
+    var guest = isGuest();
+    var badge = document.createElement('span');
+    badge.className = 'auth-role' + (guest ? ' is-guest' : '');
+    badge.id = 'authRole';
+    badge.textContent = guest ? '访客 · 限速 ' + GUEST_CAP + '%' : '操作员';
+    tags.appendChild(badge);
+
+    if (!guest) {
+      var sb = document.createElement('button');
+      sb.type = 'button';
+      sb.className = 'auth-chip';
+      sb.id = 'authSess';
+      sb.textContent = '在线';
+      sb.addEventListener('click', toggleSessions);
+      tags.appendChild(sb);
+    }
+
+    var out = document.createElement('button');
+    out.type = 'button';
+    out.className = 'auth-chip auth-out';
+    out.id = 'authOut';
+    out.textContent = '退出';
+    out.addEventListener('click', doLogout);
+    tags.appendChild(out);
+
+    host.appendChild(tags);
+    document.body.classList.add('auth-on');
+  }
+
+  /* 访客：滑条封顶 40%、预设档位改成 20/30/40、加「访客上限」提示 */
+  function applyGuest() {
+    var bar = document.getElementById('ctlSpeed');
+    var val = document.getElementById('ctlSpeedVal');
+    var row = bar ? bar.parentNode : null;
+    if (!bar) return;
+
+    bar.max = String(GUEST_CAP);
+    if (parseInt(bar.value, 10) > GUEST_CAP || isNaN(parseInt(bar.value, 10))) {
+      bar.value = String(GUEST_CAP);
+    }
+    if (val) val.textContent = bar.value + '%';
+
+    var presets = document.querySelectorAll('.ctl-p');
+    var vals = [20, 30, GUEST_CAP];
+    for (var i = 0; i < presets.length; i++) {
+      var b = presets[i];
+      if (i < vals.length) {
+        b.setAttribute('data-s', String(vals[i]));
+        b.textContent = ['慢', '中', '快'][i];
+        b.removeAttribute('hidden');
+      } else {
+        b.hidden = true;
+      }
+    }
+
+    if (row && row.parentNode && !document.querySelector('.ctl-cap')) {
+      var cap = document.createElement('div');
+      cap.className = 'ctl-cap';
+      cap.textContent = '访客上限 ' + GUEST_CAP + '%';
+      row.parentNode.insertBefore(cap, row.nextSibling);
+    }
+
+    /* 让原有的 paint() 重画一次（只派发事件，不改它的代码） */
+    try { bar.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+  }
+
+  function doLogout() {
+    var fired = false;
+    function done() {
+      if (fired) return;
+      fired = true;
+      ssDel(TOKEN_KEY);
+      ssDel(ROLE_KEY);
+      location.reload();
+    }
+    try {
+      window.fetch('/api/logout', { method: 'POST' }).then(done, done);
+      setTimeout(done, 1500);      // 后端不响应也不卡住
+    } catch (e) { done(); }
+  }
+
+  /* ============ 5. 在线会话（仅 operator） ============ */
+  var drawer = null, sessList = null, sessMsg = null, sessTimer = null;
+
+  function toggleSessions() {
+    if (drawer && !drawer.hidden) { closeSessions(); return; }
+    openSessions();
+  }
+
+  function openSessions() {
+    buildSessions();
+    drawer.hidden = false;
+    refreshSessions();
+    if (sessTimer) clearInterval(sessTimer);
+    sessTimer = setInterval(refreshSessions, 5000);
+  }
+
+  function closeSessions() {
+    if (drawer) drawer.hidden = true;
+    if (sessTimer) { clearInterval(sessTimer); sessTimer = null; }
+  }
+
+  function buildSessions() {
+    if (drawer) return;
+    injectCss();
+    drawer = document.createElement('div');
+    drawer.className = 'sess-drawer';
+    drawer.id = 'sessDrawer';
+    drawer.hidden = true;
+    drawer.innerHTML =
+      '<div class="sess-head">' +
+        '<span class="sess-title">在线会话 <em id="sessCount" style="font-style:normal;color:#6f8296">0</em></span>' +
+        '<span class="sess-acts">' +
+          '<button class="sess-x" id="sessRefresh" type="button" aria-label="刷新">⟳</button>' +
+          '<button class="sess-x" id="sessClose" type="button" aria-label="关闭">×</button>' +
+        '</span>' +
+      '</div>' +
+      '<div class="sess-msg" id="sessMsg" role="status" aria-live="polite"></div>' +
+      '<div id="sessList"></div>';
+    document.body.appendChild(drawer);
+
+    sessList = drawer.querySelector('#sessList');
+    sessMsg = drawer.querySelector('#sessMsg');
+    drawer.querySelector('#sessClose').addEventListener('click', closeSessions);
+    drawer.querySelector('#sessRefresh').addEventListener('click', refreshSessions);
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && drawer && !drawer.hidden) closeSessions();
+    });
+  }
+
+  function setSessMsg(text, bad) {
+    if (!sessMsg) return;
+    sessMsg.textContent = text || '';
+    if (bad) sessMsg.classList.add('bad');
+    else sessMsg.classList.remove('bad');
+  }
+
+  function refreshSessions() {
+    if (!sessList) return;
+    window.fetch('/api/sessions', { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function (d) {
+        if (!d || d.ok !== true) throw new Error((d && d.error) || '服务端拒绝');
+        renderSessions(d.sessions || []);
+      })
+      .catch(function (e) {
+        setSessMsg('读取会话失败：' + e.message, true);
+      });
+  }
+
+  function sinceText(s) {
+    var m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(s || ''));
+    if (!m) return '—';
+    var d = new Date();
+    var t0 = (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0));
+    var t1 = d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+    var diff = t1 - t0;
+    if (diff < 0) diff += 86400;
+    var hh = Math.floor(diff / 3600);
+    var mm = Math.floor((diff % 3600) / 60);
+    var ss = diff % 60;
+    if (hh > 0) return hh + '时' + (mm < 10 ? '0' : '') + mm + '分';
+    if (mm > 0) return mm + '分' + (ss < 10 ? '0' : '') + ss + '秒';
+    return ss + '秒';
+  }
+
+  function renderSessions(list) {
+    if (!sessList) return;
+    var cnt = document.getElementById('sessCount');
+    if (cnt) cnt.textContent = String(list.length);
+    sessList.innerHTML = '';
+
+    if (!list.length) {
+      var empty = document.createElement('div');
+      empty.className = 'sess-empty';
+      empty.textContent = '当前没有在线会话';
+      sessList.appendChild(empty);
+      return;
+    }
+
+    list.forEach(function (s) {
+      var row = document.createElement('div');
+      row.className = 'sess-row';
+
+      var r1 = document.createElement('div');
+      r1.className = 'sess-r1';
+
+      var role = document.createElement('span');
+      role.className = 'sess-role ' + (s.role === 'operator' ? 'op' : 'gu');
+      role.textContent = s.role === 'operator' ? '主人' : '访客';
+      r1.appendChild(role);
+
+      var ip = document.createElement('span');
+      ip.className = 'sess-ip';
+      ip.textContent = s.ip || '—';
+      r1.appendChild(ip);
+
+      if (s.you) {
+        var me = document.createElement('span');
+        me.className = 'sess-me';
+        me.textContent = '我';
+        r1.appendChild(me);
+      } else {
+        var kb = document.createElement('button');
+        kb.type = 'button';
+        kb.className = 'sess-kick';
+        kb.textContent = '踢下线';
+        kb.addEventListener('click', function () { kickSession(s.id, kb); });
+        r1.appendChild(kb);
+      }
+
+      var r2 = document.createElement('div');
+      r2.className = 'sess-r2';
+      r2.textContent = '在线 ' + sinceText(s.since) + ' · 最后活动 ' + (s.last_seen || '—');
+
+      row.appendChild(r1);
+      row.appendChild(r2);
+      sessList.appendChild(row);
+    });
+  }
+
+  function kickSession(id, btn) {
+    if (btn) { btn.disabled = true; btn.textContent = '踢出中'; }
+    window.fetch('/api/kick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        return { ok: r.ok, d: d || {} };
+      });
+    }).then(function (res) {
+      if (res.ok && res.d.ok === true) setSessMsg('已踢下线：' + id, false);
+      else setSessMsg('踢下线失败：' + (res.d.error || '服务端拒绝'), true);
+      refreshSessions();
+    }).catch(function () {
+      setSessMsg('踢下线失败：连不上后端', true);
+      if (btn) { btn.disabled = false; btn.textContent = '踢下线'; }
+    });
+  }
+
+  /* ============ 6. 启动：先问后端要不要密码 ============ */
+  function finishOpen() {
+    AUTH.required = false;
+    AUTH.role = 'none';
+    if (!AUTH.ready) { AUTH.ready = true; releaseReady(); }
+  }
+
+  function boot() {
+    AUTH.token = ssGet(TOKEN_KEY) || null;
+    var savedRole = ssGet(ROLE_KEY) || 'none';
+
+    var timer = setTimeout(finishOpen, 4000);   // 4 秒没结果：当作没启用，绝不把页面卡死
+
+    rawFetch('/api/auth', { cache: 'no-store' })
+      .then(function (r) {
+        return r.json().catch(function () { return null; }).then(function (d) {
+          return { status: r.status, d: d };
+        });
+      })
+      .then(function (res) {
+        clearTimeout(timer);
+        var d = res.d || {};
+        if (res.status === 200 && d.required === true) {
+          AUTH.required = true;
+          if (AUTH.token) {
+            /* 同一标签页刷新：沿用会话里的 token，先放行；失效时第一个 401 会踢回登录 */
+            AUTH.ready = true;
+            applyRole(savedRole === 'guest' || savedRole === 'viewer' ? 'guest' : 'operator');
+            releaseReady();
+          } else {
+            showGate('', '');
+            /* 队列先扣住：登录成功后再一次性放行，避免未授权请求刷后端 */
+          }
+        } else {
+          finishOpen();      // required=false / 404 / 字段不全 → 与改动前完全一致
+        }
+      })
+      .catch(function () {
+        clearTimeout(timer);
+        finishOpen();        // 断网、后端没起：页面照常打开
+      });
+  }
+
+  if (document.readyState === 'loading') {
+    boot();
+  } else {
+    boot();
+  }
+})();
+</script>
+
 <!--
   ==================================================================================
   【小白必读 · 二：这个页面由哪几块组成？】
@@ -4012,6 +4614,414 @@
     }
 
   });
+})();
+</script>
+
+<!-- ======================================================================
+     [宽屏 / 横屏自适应层 · LAYOUT 2.0]  2026-12-01
+     只做布局与触控尺寸，不改任何脚本逻辑、不删任何既有补丁：
+       · ≥1000px：保持原三列 + 右侧 236px 空档（补丁①原样保留，这里只补安全区）
+       · 700–999px：左侧主区两栏（状态/曲线/日志优先），右侧 208px 常驻遥控栏
+       · <700px：单列；遥控面板与摇杆收进右下角小圆钮，点开为浮层
+       · 短屏（高 ≤520px）：横向优先，状态 / 曲线 / 日志三块同屏
+     整段删掉即精确回退到打磨后的样子。
+     ====================================================================== -->
+<style id="layout2-css">
+  /* ---------- 遥控入口圆钮（默认隐藏，仅 <700px 使用） ---------- */
+  .remote-fab{
+    display:none;
+    position:fixed;
+    z-index:84;
+    right:calc(16px + env(safe-area-inset-right));
+    bottom:calc(16px + env(safe-area-inset-bottom));
+    width:58px; height:58px;
+    align-items:center; justify-content:center;
+    padding:0; cursor:pointer;
+    color:var(--cy);
+    background:radial-gradient(circle at 50% 38%, rgba(0,229,255,.24), rgba(6,10,16,.96) 72%);
+    border:1px solid rgba(0,229,255,.55);
+    border-radius:50%;
+    box-shadow:0 0 22px rgba(0,229,255,.32), inset 0 0 18px rgba(0,229,255,.10);
+    -webkit-tap-highlight-color:transparent;
+    transition:transform .16s ease, box-shadow .16s ease;
+  }
+  .remote-fab:active{ transform:scale(.94); }
+  .remote-fab svg{ width:24px; height:24px; display:block; }
+  .remote-fab .fab-x{ display:none; }
+  body.remote-open .remote-fab .fab-dpad{ display:none; }
+  body.remote-open .remote-fab .fab-x{ display:block; }
+
+  /* 浮层遮罩：只在小屏出现，点它关闭遥控浮层 */
+  .remote-scrim{
+    display:none;
+    position:fixed; inset:0; z-index:78;
+    background:rgba(2,4,8,.58);
+    opacity:0; pointer-events:none;
+    transition:opacity .2s ease;
+  }
+
+  /* ================= 700–999px：左右分栏（左内容 / 右遥控栏） ================= */
+  @media (min-width:700px) and (max-width:999px){
+    body{ height:100vh; overflow:hidden; padding-bottom:0; }
+    .header{
+      flex-wrap:nowrap;
+      gap:12px;
+      padding:9px calc(16px + env(safe-area-inset-right)) 9px calc(16px + env(safe-area-inset-left));
+    }
+    .conn{ order:0; flex-basis:auto; }
+    .hdr-time{ margin-left:auto; }
+
+    .dash{
+      grid-template-columns:minmax(0,1.12fr) minmax(0,.88fr);
+      grid-template-rows:none;
+      grid-auto-rows:auto;
+      grid-template-areas:
+        "status chart"
+        "logs   logs"
+        "gauges counter"
+        "chat   drive";
+      gap:10px;
+      padding:10px calc(208px + env(safe-area-inset-right)) 14px calc(12px + env(safe-area-inset-left));
+      overflow:auto;
+    }
+    .area-status{ min-height:168px; }
+    .area-chart{ min-height:168px; }
+    .area-logs{ height:auto; min-height:150px; max-height:240px; }
+    .area-gauges{ min-height:170px; }
+    .area-counter{ min-height:176px; }
+    .area-chat{ min-height:220px; }
+    .area-drive{ min-height:180px; }
+    .status-value{ font-size:30px; }
+    .log-body{ padding-right:14px; }
+
+    /* 右侧常驻遥控栏：摇杆贴底，面板在其上方 */
+    .joystick{
+      width:148px; height:148px;
+      right:calc(18px + env(safe-area-inset-right));
+      bottom:calc(18px + env(safe-area-inset-bottom));
+    }
+    #ctlDock{
+      width:178px;
+      right:calc(18px + env(safe-area-inset-right));
+      bottom:calc(180px + env(safe-area-inset-bottom));
+      max-height:calc(100vh - 200px);
+      overflow-y:auto;
+      padding:9px 10px 10px;
+      font-size:10px;
+    }
+    .ctl-key{ display:none; }
+  }
+
+  /* ================= 短屏（横向手机 / 分屏）：三块优先同屏 ================= */
+  @media (min-width:700px) and (max-width:999px) and (max-height:520px){
+    .header{ padding:6px calc(12px + env(safe-area-inset-right)) 6px calc(12px + env(safe-area-inset-left)); gap:10px; }
+    .brand h1{ font-size:13px; }
+    .brand span{ display:none; }
+    .hdr-time{ font-size:10px; }
+    .conn-text{ font-size:10px; }
+
+    .dash{
+      grid-template-rows:minmax(140px,1.05fr) minmax(120px,.95fr);
+      grid-auto-rows:minmax(150px,auto);
+      gap:8px;
+      padding-top:8px;
+      padding-bottom:calc(10px + env(safe-area-inset-bottom));
+    }
+    .area-status,
+    .area-chart,
+    .area-logs{ min-height:0; max-height:none; }
+    .panel{ padding:9px 11px; }
+    .panel-head{ margin-bottom:5px; }
+    .status-value{ font-size:24px; }
+    .status-meta{ padding-top:6px; }
+    .joystick{ width:132px; height:132px; }
+    #ctlDock{ bottom:calc(164px + env(safe-area-inset-bottom)); max-height:calc(100vh - 180px); }
+  }
+
+  /* ================= <700px：单列 + 遥控小圆钮 ================= */
+  @media (max-width:699px){
+    html, body{ overflow-x:hidden; }
+    body{ padding-bottom:calc(96px + env(safe-area-inset-bottom)); }
+    .header{
+      padding-left:calc(12px + env(safe-area-inset-left));
+      padding-right:calc(12px + env(safe-area-inset-right));
+    }
+    .dash{
+      padding-left:calc(10px + env(safe-area-inset-left));
+      padding-right:calc(10px + env(safe-area-inset-right));
+      padding-bottom:calc(12px + env(safe-area-inset-bottom));
+    }
+
+    .remote-fab{ display:flex; }
+    .remote-scrim{ display:block; }
+    body.remote-open .remote-scrim{ opacity:1; pointer-events:auto; }
+
+    /* 默认收起：摇杆与遥控面板都不出现在页面上 */
+    #joystick{ display:none; }
+    #ctlDock{ display:none; }
+
+    /* 点开后：面板在上、摇杆在下，全部贴在右下角 */
+    body.remote-open #joystick{
+      display:grid;
+      width:168px; height:168px;
+      right:calc(14px + env(safe-area-inset-right));
+      bottom:calc(84px + env(safe-area-inset-bottom));
+      z-index:82;
+    }
+    body.remote-open #ctlDock{
+      display:block;
+      width:min(258px, calc(100vw - 24px));
+      right:calc(12px + env(safe-area-inset-right));
+      bottom:calc(262px + env(safe-area-inset-bottom));
+      max-height:calc(100vh - 300px);
+      overflow-y:auto;
+      z-index:82;
+    }
+
+    /* ---- 44×44 触控下限 ---- */
+    .jbtn{ font-size:13px; border-radius:8px; }
+    .ctl-p, .ctl-rb{ min-height:44px; font-size:11px; }
+    .ctl-stop{ min-height:46px; }
+    .ctl-csv{ min-height:44px; font-size:11px; }
+    .dock-toggle{ min-height:44px; }
+    .chat-input{ min-height:44px; font-size:13px; }
+    .btn-send{ min-height:44px; padding:0 16px; }
+    #clearBtn{ min-height:44px; padding:0 12px; }
+
+    /* 滑条：手势区抬到 44px，视觉上的轨道仍只有 3px */
+    .ctl-range{ height:44px; background:transparent; }
+    .ctl-range::-webkit-slider-runnable-track{
+      height:3px; border-radius:3px;
+      background:linear-gradient(90deg,#00e5ff,#a855f7);
+    }
+    .ctl-range::-moz-range-track{
+      height:3px; border-radius:3px;
+      background:linear-gradient(90deg,#00e5ff,#a855f7);
+    }
+    .ctl-range::-webkit-slider-thumb{
+      width:22px; height:22px; margin-top:-9.5px;
+    }
+  }
+
+  /* 短屏 + 小屏（如 667×375 横屏手机）：面板改成全高右侧抽屉，别和摇杆抢位置 */
+  @media (max-width:699px) and (max-height:520px){
+    body.remote-open #ctlDock{
+      left:calc(8px + env(safe-area-inset-left));
+      right:auto;
+      top:calc(8px + env(safe-area-inset-top));
+      bottom:calc(8px + env(safe-area-inset-bottom));
+      width:min(244px, calc(100vw - 200px));
+      max-height:none;
+    }
+    body.remote-open #joystick{
+      right:calc(12px + env(safe-area-inset-right));
+      bottom:calc(16px + env(safe-area-inset-bottom));
+    }
+  }
+
+  /* ================= ≥1000px：桌面原有布局不动，仅补安全区 ================= */
+  @media (min-width:1000px){
+    .header{
+      padding-left:calc(20px + env(safe-area-inset-left));
+      padding-right:calc(20px + env(safe-area-inset-right));
+    }
+    .dash{
+      padding-left:calc(16px + env(safe-area-inset-left));
+      padding-bottom:calc(14px + env(safe-area-inset-bottom));
+    }
+    .joystick{
+      right:calc(20px + env(safe-area-inset-right));
+      bottom:calc(20px + env(safe-area-inset-bottom));
+    }
+    #ctlDock{
+      right:calc(16px + env(safe-area-inset-right));
+      bottom:calc(184px + env(safe-area-inset-bottom));
+    }
+  }
+</style>
+
+<script id="layout2-js">
+/*
+  [自适应层脚本] 三件事，全部是追加行为，不碰原有逻辑：
+    1) <700px 建一个遥控圆钮 + 遮罩，点开/收起摇杆与遥控面板
+    2) 摇杆支持触摸拖动：按方位切换动作，仍然复用原有 pressAction / releaseAction
+       （按住续发、松手停、20 秒兜底全部照旧，因为这里只派发原生指针事件）
+    3) 700–999px 保证遥控面板常驻展开（打磨层在 ≤900px 会默认折叠它）
+*/
+(function () {
+  'use strict';
+
+  function $(id) { return document.getElementById(id); }
+
+  var fab = null, scrim = null;
+
+  var SVG_DPAD =
+    '<svg class="fab-dpad" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 4.2v15.6M4.2 12h15.6"/>' +
+    '<path d="M12 4.2 9.6 6.6M12 4.2l2.4 2.4M12 19.8l-2.4-2.4M12 19.8l2.4-2.4"/>' +
+    '<path d="M4.2 12l2.4-2.4M4.2 12l2.4 2.4M19.8 12l-2.4-2.4M19.8 12l-2.4 2.4"/>' +
+    '</svg>';
+
+  var SVG_X =
+    '<svg class="fab-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" aria-hidden="true">' +
+    '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>' +
+    '</svg>';
+
+  function buildFab() {
+    if (fab) return;
+    scrim = document.createElement('div');
+    scrim.className = 'remote-scrim';
+    scrim.id = 'remoteScrim';
+    scrim.addEventListener('click', function () { setOpen(false); });
+    document.body.appendChild(scrim);
+
+    fab = document.createElement('button');
+    fab.type = 'button';
+    fab.className = 'remote-fab';
+    fab.id = 'remoteFab';
+    fab.setAttribute('aria-controls', 'joystick');
+    fab.setAttribute('aria-expanded', 'false');
+    fab.setAttribute('aria-label', '打开遥控面板');
+    fab.innerHTML = SVG_DPAD + SVG_X;
+    fab.addEventListener('click', function () {
+      setOpen(!document.body.classList.contains('remote-open'));
+    });
+    document.body.appendChild(fab);
+  }
+
+  function setOpen(open) {
+    document.body.classList.toggle('remote-open', !!open);
+    if (fab) fab.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!open) {
+      /* 收起浮层时如果还按着方向键，必须立刻补一个 stop */
+      drag = { id: null, dir: null, el: null };
+      try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); } catch (e) {}
+    }
+    syncDock();
+  }
+
+  /* ---------- 遥控面板展开状态 ---------- */
+  function syncDock() {
+    var dock = $('ctlDock');
+    if (!dock) return;
+    var w = window.innerWidth;
+    var h = window.innerHeight;
+    var open = document.body.classList.contains('remote-open');
+    var shortScreen = h <= 520;
+
+    if (w >= 700) {
+      /* 侧栏模式：高屏常驻展开；矮屏（横屏手机）留给折叠头，避免溢出 */
+      if (shortScreen) dock.classList.add('dock-collapsed');
+      else dock.classList.remove('dock-collapsed');
+    } else if (open) {
+      dock.classList.remove('dock-collapsed');
+    } else {
+      dock.classList.add('dock-collapsed');
+    }
+  }
+
+  /* ---------- 摇杆触摸拖动 ---------- */
+  var drag = { id: null, dir: null, el: null };
+
+  function dirFromPoint(x, y, rect) {
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    var dx = (x - cx) / (rect.width / 2);
+    var dy = (y - cy) / (rect.height / 2);
+    if (Math.abs(dx) < 0.28 && Math.abs(dy) < 0.28) return null;  // 中心死区
+    if (Math.abs(dx) > Math.abs(dy)) return dx > 0 ? 'right' : 'left';
+    return dy > 0 ? 'backward' : 'forward';
+  }
+
+  function btnOf(action) {
+    return document.querySelector('#joystick .jbtn[data-action="' + action + '"]');
+  }
+
+  function fire(btn, type) {
+    if (!btn) return;
+    try {
+      btn.dispatchEvent(new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: drag.id || 1,
+        pointerType: 'touch'
+      }));
+    } catch (e) {}
+  }
+
+  function applyDir(action) {
+    if (action === drag.dir) return;
+    if (drag.el) fire(drag.el, 'pointerup');      // 走原有 releaseAction：会补发 stop
+    drag.dir = action;
+    drag.el = action ? btnOf(action) : null;
+    if (drag.el) fire(drag.el, 'pointerdown');    // 走原有 pressAction：会开续发定时器
+  }
+
+  function bindDrag() {
+    var joy = $('joystick');
+    if (!joy || joy.getAttribute('data-drag') === '1') return;
+    joy.setAttribute('data-drag', '1');
+
+    joy.addEventListener('pointerdown', function (e) {
+      if (!e.isTrusted) return;
+      if (document.body.classList.contains('role-viewer')) return;
+      if (e.target && e.target.closest && e.target.closest('.jbtn')) {
+        /* 直接按在方向键上：沿用原生逻辑，这里只记录状态，不重复发指令 */
+        var b = e.target.closest('.jbtn');
+        drag.id = e.pointerId;
+        drag.dir = b.getAttribute('data-action') === 'stop' ? null : b.getAttribute('data-action');
+        drag.el = drag.dir ? b : null;
+      } else {
+        /* 按在按钮之间的空隙：按方位换算成方向键 */
+        drag.id = e.pointerId;
+        drag.dir = null;
+        drag.el = null;
+        applyDir(dirFromPoint(e.clientX, e.clientY, joy.getBoundingClientRect()));
+      }
+      try { joy.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+
+    joy.addEventListener('pointermove', function (e) {
+      if (!e.isTrusted || drag.id !== e.pointerId) return;
+      var act = dirFromPoint(e.clientX, e.clientY, joy.getBoundingClientRect());
+      if (!act) return;                    // 在中心死区里：保持当前动作
+      applyDir(act);
+    });
+
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (t) {
+      joy.addEventListener(t, function (e) {
+        if (!e.isTrusted && t !== 'lostpointercapture') return;   // 忽略自己派发的合成事件
+        if (drag.id === e.pointerId || drag.id === null) {
+          drag.id = null;
+          drag.dir = null;
+          drag.el = null;
+        }
+      });
+    });
+  }
+
+  function onResize() {
+    if (window.innerWidth >= 700 && document.body.classList.contains('remote-open')) {
+      document.body.classList.remove('remote-open');
+      if (fab) fab.setAttribute('aria-expanded', 'false');
+    }
+    syncDock();
+  }
+
+  function init() {
+    buildFab();
+    bindDrag();
+    syncDock();
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', function () {
+      setTimeout(onResize, 260);
+    });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
 })();
 </script>
 

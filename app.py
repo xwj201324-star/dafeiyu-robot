@@ -1472,26 +1472,36 @@ async def device_standby(by: str = "") -> dict:
     为什么需要它：手动「叫醒一次」之后，本来只能等它自己超时、或者走过去按键、
     或者再喊一声让它结束 —— 尤其它正在跟别人说话时，你根本插不上嘴。
     这个按钮就是"闭嘴、回去睡觉"，**不影响唤醒授权状态**（授权还在，还能再叫醒）。
+
+    为什么要重试：它正在播报时，设备发出去的 abort 要等这一句播完才真正生效，
+    第一发看起来"没反应"。实测（2026-12-01，真板子）第一发生在回话中间时
+    status 还是 Speaking，1 秒后补一发立刻回 Standby —— 所以这里最多补两次。
     """
-    prev = LAST_FRAME.get("status")
-    sent = await _board_send({"type": "standby"})
+    tries = 0
+    sent_any = False
     asleep = False
-    if sent:
-        for _ in range(10):                      # 最多等 2.5 秒看它有没有真的回待机
+    for _ in range(3):
+        tries += 1
+        sent = await _board_send({"type": "standby"})
+        sent_any = sent_any or sent
+        if not sent:
+            break
+        for _ in range(6):                       # 每次最多等 1.5 秒
             await asyncio.sleep(0.25)
-            st = LAST_FRAME.get("status")
-            if st in STANDBY_STATES and st != prev:
+            if LAST_FRAME.get("status") in STANDBY_STATES:
                 asleep = True
                 break
-            if st in STANDBY_STATES and prev in STANDBY_STATES:
-                asleep = True                    # 本来就在待机，命令生效即可
-                break
-    if not sent and not WAKE["error"]:
+        if asleep:
+            break
+    if not sent_any and not WAKE["error"]:
         WAKE["error"] = "板子没在线：串口没连、WiFi 也没找到它"
-    log.info("一键待机（%s）→ %s", by or "主人",
-             "已回待机" if asleep else ("已下发但没看到状态变化" if sent else "板子没在线"))
-    return {"ok": bool(sent), "sent": sent, "asleep": asleep,
-            "error": "" if sent else WAKE["error"], "wake": wake_public()}
+    if sent_any:
+        log.info("一键待机（%s）→ %s（发了 %d 次）", by or "主人",
+                 "已回待机" if asleep else "已下发但没看到状态变化", tries)
+    else:
+        log.info("一键待机（%s）→ 板子没在线", by or "主人")
+    return {"ok": sent_any, "sent": sent_any, "asleep": asleep, "tries": tries,
+            "error": "" if sent_any else WAKE["error"], "wake": wake_public()}
 
 
 async def wake_tick():

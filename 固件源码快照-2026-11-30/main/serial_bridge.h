@@ -25,4 +25,19 @@ void DfyTelemetryJson(char* out, size_t len);
 // Must be called by every command path (serial AND wifi).
 void DfyNoteMove(const char* action, int speed, int seconds);
 
+// ---------------------------------------------------------------- 语音唤醒授权
+// 由 PC 端 /api/wake 下发。**未授权时唤醒词照样在本地跑，但事件被丢弃**：
+// 不建会话、不出声、不动状态 —— 从外面看就是"没听见"。
+//
+// 命令（串口一行 JSON，WiFi 走同名接口）：
+//   {"type":"wake","enabled":1,"timeout":1200}   → 授权 1200 秒
+//   {"type":"wake","enabled":0}                  → 立刻收回
+//   {"type":"wake","now":1}                      → 叫醒一次（不改授权状态）
+//   {"type":"standby"}                           → 一键待机（不改授权状态）
+void DfyWakeSet(bool enabled, int timeout_s);
+void DfyWakeInvokeNow();
+void DfyStandbyNow();
+bool DfyWakeEnabled();      // application.cc 用它拦唤醒词
+int DfyWakeRemainSec();     // 遥测里的 wkr
+
 #endif  // __SERIAL_BRIDGE_H__

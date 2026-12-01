@@ -940,6 +940,26 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    // ★ 语音唤醒授权闸门（固件 V1.1）：没授权就当作没听见 ——
+    //   不建会话、不出声、不动状态，外面看就是"没醒过"。
+    //
+    //   为什么必须拦在这里、而不是音频回调里：
+    //   探测器命中后**自己会停**，要有人把它重新开起来（下面这行）。
+    //   在音频回调里直接丢弃的话，AFE 就再也不会报唤醒词了，
+    //   表现是"关一次以后永远喊不醒"，而且极难查。
+    //
+    //   为什么不在授权关闭时 disable_wakenet()：
+    //   状态机回 Idle 那一段会无条件 EnableWakeWordDetection(true)，
+    //   自己 disable 会跟它打架，出现"关了又自己开"的幽灵状态。
+    if (!DfyWakeEnabled()) {
+        pending_local_cmd_.clear();      // 未授权的指令词别留到下一次
+        audio_service_.EnableWakeWordDetection(true);
+        // 用 INFO 而不是 DEBUG：这是"被拦下的误唤醒"，属于要能事后查的事件
+        // （谁叫的不知道，但至少能看到它被拦了、什么时候被拦的）
+        ESP_LOGI(TAG, "wake word ignored (not authorized)");
+        return;
+    }
+
     // 本地指令词（移动）：在主任务里执行，不建会话、不走网络
     if (!pending_local_cmd_.empty()) {
         std::string w = pending_local_cmd_;

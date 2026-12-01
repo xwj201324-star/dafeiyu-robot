@@ -23,6 +23,98 @@ static int s_pwm_l = 0;
 static int s_pwm_r = 0;
 static int64_t s_move_until_us = 0;
 
+// ---------------------------------------------------------------- 语音唤醒授权
+// 设计决定（2026-12-01，改之前先读这段）：
+//
+//  * **不写 NVS**。板子一复位就回到"未授权"（fail-closed）。
+//    为什么故意的：授权状态要是掉电后还留着，半夜在客厅掉电复位一次，
+//    第二天起床它又能被任何人叫醒 —— 那正是这套功能要解决的问题本身。
+//    复位后由 PC 端自动补发（后端每 2 秒看一眼），体验上无感。
+//    顺带还避开了"正在写 NVS 时掉电"这种真能把 flash 写坏的情况。
+//
+//  * **不动 AFE 的 wakenet**，只在 application.cc 里丢弃唤醒事件。
+//    因为固件里有多处会 EnableWakeWordDetection(true)（状态机回 Idle 时会自动开），
+//    自己再去 disable 会跟它打架，出现"关了又自己开"的幽灵状态。
+//    丢弃事件是行为上唯一可靠的闸门，CPU 的开销本来就在跑。
+static portMUX_TYPE s_wake_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_wake_enabled = false;
+static int64_t s_wake_until_us = 0;
+
+void DfyWakeSet(bool enabled, int timeout_s) {
+    if (enabled) {
+        if (timeout_s < 30) timeout_s = 30;
+        if (timeout_s > 7200) timeout_s = 7200;
+    }
+    portENTER_CRITICAL(&s_wake_mux);
+    s_wake_enabled = enabled;
+    s_wake_until_us = enabled ? (esp_timer_get_time() + (int64_t)timeout_s * 1000000LL) : 0;
+    portEXIT_CRITICAL(&s_wake_mux);
+    ESP_LOGI(TAG, "wake gate -> %s%s", enabled ? "ON" : "OFF",
+             enabled ? "" : " (谁都叫不醒)");
+}
+
+bool DfyWakeEnabled() {
+    bool on = false;
+    bool expired = false;
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_wake_mux);
+    if (s_wake_enabled && s_wake_until_us <= now) {
+        s_wake_enabled = false;      // 板子自到期：到点自己关，不依赖电脑
+        s_wake_until_us = 0;
+        expired = true;
+    }
+    on = s_wake_enabled;
+    portEXIT_CRITICAL(&s_wake_mux);
+    if (expired) {
+        ESP_LOGI(TAG, "wake gate auto-OFF (timeout)");
+    }
+    return on;
+}
+
+int DfyWakeRemainSec() {
+    int left_s = 0;
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_wake_mux);
+    if (s_wake_enabled && s_wake_until_us > now) {
+        left_s = (int)((s_wake_until_us - now) / 1000000LL);
+    }
+    portEXIT_CRITICAL(&s_wake_mux);
+    return left_s;
+}
+
+void DfyWakeInvokeNow() {
+    // "叫醒一次"：只有待机时才动作；已经醒着就什么都不做（不打断它说话）
+    ESP_LOGI(TAG, "remote wake (once)");
+    Application::GetInstance().Schedule([]() {
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateIdle) {
+            app.ToggleChatState();
+        } else {
+            ESP_LOGI(TAG, "remote wake: 已经醒着（state=%d），不动", (int)app.GetDeviceState());
+        }
+    });
+}
+
+void DfyStandbyNow() {
+    ESP_LOGI(TAG, "remote standby");
+    Application::GetInstance().Schedule([]() {
+        auto& app = Application::GetInstance();
+        auto st = app.GetDeviceState();
+        if (st == kDeviceStateSpeaking) {
+            // 打断当前这句话；状态机会自己收尾回 Idle
+            app.AbortSpeaking(kAbortReasonNone);
+        } else if (st == kDeviceStateListening) {
+            // 结束聆听：它的事件处理里会关音频通道并回 Idle
+            app.StopListening();
+            return;
+        }
+        if (app.GetDeviceState() != kDeviceStateIdle) {
+            app.SetDeviceState(kDeviceStateIdle);
+        }
+    });
+}
+
+
 // ---------------------------------------------------------------- telemetry
 void DfyTelemetryJson(char* out, size_t len) {
     const char* status = "Standby";
@@ -98,12 +190,13 @@ void DfyTelemetryJson(char* out, size_t len) {
 
     snprintf(out, len,
              "{\"status\":\"%s\",\"emotion\":\"%s\",\"uptime\":%u,\"mem\":%.1f,"
-             "\"rssi\":%d,\"pwm_l\":%d,\"pwm_r\":%d}",
-             status, emotion, (unsigned)uptime_s, mem_pct, rssi, pwm_l, pwm_r);
+             "\"rssi\":%d,\"pwm_l\":%d,\"pwm_r\":%d,\"wk\":%d,\"wkr\":%d}",
+             status, emotion, (unsigned)uptime_s, mem_pct, rssi, pwm_l, pwm_r,
+             DfyWakeEnabled() ? 1 : 0, DfyWakeRemainSec());
 }
 
 static void EmitTelemetry() {
-    static char json[192];
+    static char json[256];
     DfyTelemetryJson(json, sizeof(json));
     printf("%s\n", json);
     fflush(stdout);
@@ -122,7 +215,56 @@ void DfyNoteMove(const char* action, int speed, int seconds) {
     }
 }
 
+// ---------------------------------------------------------------- 极简 JSON 取值
+// 整个固件里只用到这几个字段，写个完整的 JSON 解析器不值当（还占 flash）。
+static bool JsonStr(const char* line, const char* key, char* out, size_t n) {
+    if (out == nullptr || n == 0) return false;
+    out[0] = 0;
+    char pat[32];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* p = strstr(line, pat);
+    if (p == nullptr) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == ':' || *p == '\t') p++;
+    if (*p == '"') p++;
+    size_t i = 0;
+    while (*p != 0 && *p != '"' && *p != ',' && *p != '}' && i < n - 1) {
+        out[i++] = *p++;
+    }
+    out[i] = 0;
+    return i > 0;
+}
+
+static bool JsonInt(const char* line, const char* key, int* out) {
+    char buf[24];
+    if (!JsonStr(line, key, buf, sizeof(buf))) return false;
+    *out = atoi(buf);
+    return true;
+}
+
 static void HandleCommand(const char* line) {
+    // 先看 type：唤醒授权 / 待机走这里，遥控指令还是老格式（只有 action）
+    char type[16];
+    if (JsonStr(line, "type", type, sizeof(type))) {
+        if (strcmp(type, "wake") == 0) {
+            int now = 0;
+            if (JsonInt(line, "now", &now) && now != 0) {
+                DfyWakeInvokeNow();
+                return;
+            }
+            int enabled = 0;
+            JsonInt(line, "enabled", &enabled);
+            int timeout_s = 1200;
+            if (!JsonInt(line, "timeout", &timeout_s)) timeout_s = 1200;
+            DfyWakeSet(enabled != 0, timeout_s);
+            return;
+        }
+        if (strcmp(type, "standby") == 0) {
+            DfyStandbyNow();
+            return;
+        }
+    }
+
     const char* p = strstr(line, "\"action\"");
     if (p == nullptr) {
         return;

@@ -64,6 +64,41 @@ static esp_err_t ControlHandler(httpd_req_t* req) {
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t WakeHandler(httpd_req_t* req) {
+    char query[160] = {0};
+    char val[24] = {0};
+    int enabled = -1;
+    int timeout_s = 1200;
+    int now = 0;
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "now", val, sizeof(val)) == ESP_OK) now = atoi(val);
+        if (httpd_query_key_value(query, "enabled", val, sizeof(val)) == ESP_OK) enabled = atoi(val);
+        if (httpd_query_key_value(query, "timeout", val, sizeof(val)) == ESP_OK) timeout_s = atoi(val);
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    if (now != 0) {
+        DfyWakeInvokeNow();
+    } else if (enabled >= 0) {
+        DfyWakeSet(enabled != 0, timeout_s);
+    } else {
+        return httpd_resp_send(req, "{\"ok\":false}", HTTPD_RESP_USE_STRLEN);
+    }
+    ESP_LOGI(TAG, "http wake now=%d enabled=%d timeout=%d", now, enabled, timeout_s);
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t StandbyHandler(httpd_req_t* req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    DfyStandbyNow();
+    ESP_LOGI(TAG, "http standby");
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
 static bool StaConnected() {
     wifi_ap_record_t ap = {};
     return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
@@ -109,6 +144,19 @@ static void StartServer() {
     control.method = HTTP_GET;
     control.handler = ControlHandler;
     httpd_register_uri_handler(s_server, &control);
+
+    // 语音唤醒授权（V1.1）：路径和后端 _board_send 里按 type 拼出来的一致
+    httpd_uri_t wake = {};
+    wake.uri = "/api/wake";
+    wake.method = HTTP_GET;
+    wake.handler = WakeHandler;
+    httpd_register_uri_handler(s_server, &wake);
+
+    httpd_uri_t standby = {};
+    standby.uri = "/api/standby";
+    standby.method = HTTP_GET;
+    standby.handler = StandbyHandler;
+    httpd_register_uri_handler(s_server, &standby);
 
     ESP_LOGI(TAG, "http server on :80");
     // 关掉 WiFi 省电：默认 PS_MIN_MODEM 会给下行包带来 100~300ms 抖动，

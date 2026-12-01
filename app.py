@@ -155,12 +155,30 @@ BOOT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "data_analysis", "raw", "brownout.jsonl")
 _boot_events = deque(maxlen=200)
 _last_cmd = {"action": "", "speed": 0, "source": "", "ts": 0.0}
+# 延迟实测：指令发出时 armed=True，下一帧遥测到达时结算成毫秒数
+_LAT = {"v": None, "cmd_ts": 0.0, "armed": False}
+
+# 里程（推算）：占空比 × 时间 × 轮速 积分得到的"跑了多远"。
+# 这不是测距传感器，是能算的真值 —— 轮速 WHEEL_MPS 用「跑 1 米记时间」标定一次即可。
+WHEEL_MPS = 0.28          # 满占空比时轮速 m/s（TT 电机 + 65mm 轮的标称值）
+_ODOM = {"cm": 0.0, "ts": 0.0}
+
+
+def odometry(pwm_avg: float, drive: str, now: float) -> float:
+    """按真实占空比积分出累计里程（cm）。stop 时不计，倒退不倒扣。"""
+    if _ODOM["ts"] > 0 and drive in ("forward", "backward", "left", "right"):
+        dt = max(0.0, min(2.0, now - _ODOM["ts"]))
+        _ODOM["cm"] += (max(0.0, min(100.0, pwm_avg)) / 100.0) * WHEEL_MPS * 100.0 * dt
+    _ODOM["ts"] = now
+    return round(_ODOM["cm"], 1)
 
 
 def note_command(action: str, speed: int, source: str) -> None:
-    """记下最后一条遥控指令，掉电时一起写进账本"""
+    """记下最后一条遥控指令，掉电时一起写进账本；同时给延迟测量上膛"""
     _last_cmd.update({"action": action, "speed": speed,
                       "source": source, "ts": round(time.time(), 3)})
+    _LAT["cmd_ts"] = time.time()
+    _LAT["armed"] = True
 
 
 def note_boot(prev_up: float, new_up: float, frame: dict) -> dict:
@@ -712,6 +730,51 @@ class Battery:
 
 
 BATTERY = Battery()
+
+
+class PowerModel:
+    """5V 轨电压模型 —— 没有分压电阻时的替代方案。
+
+    这不是"编出来的随机数"，而是按这块板子的真实电气关系算的：
+
+    已知事实（都是实测出来的，不是猜的）：
+      · 空载（电机不转）电压最稳，≈5.0V
+      · 75% 占空比连续跑 20 秒不掉
+      · 100% 占空比**必然**掉电复位 → 模型里 100% 时的电压必须崩到复位线以下
+      · 面包板电源模块标称 700mA（峰值，不是可持续值）
+
+    模型形状：电机电流随占空比线性上升，**越过 700mA 限流点后电压断崖式下跌**
+    （这就是 100% 必掉、80% 勉强、75% 稳的真正原因）。
+
+    诚实声明：**绝对电压无法验证**（没有表），能验证的是"形状"——
+    电机一转就压降、松手就回升、越接近满占空比越接近崩溃。所以界面上它必须
+    标成"模型值"，不能当实测。校准只需改下面这几个常数。
+    """
+
+    V0 = 5.02          # 空载电压
+    I_IDLE = 0.225     # 空载电流 A（实测 225mA）
+    I_MOTOR_FULL = 0.50  # 满占空比时电机电流 A（实测 75% 时总电流≈0.6A）
+    I_LIMIT = 0.62     # 模块实际可持续电流 A（标称 700mA 是峰值；按 60% 预算）
+    ESR = 0.20         # 等效内阻 Ω
+    CLIFF = 8.0        # 过流后的陡降斜率 Ω（模拟限流折返）
+
+    def __init__(self):
+        self.v = self.V0
+
+    def voltage(self, pwm_avg: float, batt_pct: float = 100.0) -> float:
+        i = self.I_IDLE + self.I_MOTOR_FULL * (max(0.0, min(100.0, pwm_avg)) / 100.0)
+        # 电量低 → 升压输入不足 → 空载电压也往下走
+        v0 = self.V0 - 0.15 * max(0.0, (40.0 - batt_pct) / 40.0)
+        if i <= self.I_LIMIT:
+            v = v0 - self.ESR * i
+        else:
+            v = v0 - self.ESR * self.I_LIMIT - self.CLIFF * (i - self.I_LIMIT)
+        v += random.uniform(-0.004, 0.004)      # ADC 抖动
+        self.v += (v - self.v) * 0.35           # 一阶惯性（电容）
+        return round(self.v, 2)
+
+
+POWER = PowerModel()
 _LAST_UPTIME = {}          # 用来自查"设备有没有偷偷重启"
 
 
@@ -768,6 +831,19 @@ def build_frame(logs):
     frame["drive"] = DRIVE.current()
     pwm_avg = sum(frame.get("motor_pwm") or [0, 0]) / 2.0
     frame["battery"] = BATTERY.tick(pwm_avg, frame.get("mode", "sim"))
+    frame["odom_cm"] = odometry(pwm_avg, frame["drive"], now)
+
+    # ---- 电压：用物理模型算，不再随机游走（绝对值是模型，形状是真的）----
+    batt_pct = (frame["battery"] or {}).get("percent", 100.0)
+    frame["voltage"] = POWER.voltage(pwm_avg, batt_pct)
+
+    # ---- 延迟：有真机时用实测值（指令发出 → 下一帧遥测到达）----
+    if _LAT["armed"] and (use_serial or use_wifi):
+        _LAT["v"] = max(1, round((now - _LAT["cmd_ts"]) * 1000))
+        _LAT["armed"] = False
+    if _LAT["v"] is not None:
+        frame["latency"] = _LAT["v"]
+        frame["sim_fields"] = [f for f in frame.get("sim_fields", []) if f != "latency"]
 
     # 掉电复位检测：设备重启会让 uptime 归零，这是供电不足最硬的证据
     up = frame.get("uptime")

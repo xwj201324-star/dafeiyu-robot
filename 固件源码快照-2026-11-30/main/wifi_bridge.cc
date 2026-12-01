@@ -99,6 +99,28 @@ static esp_err_t StandbyHandler(httpd_req_t* req) {
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t VolumeHandler(httpd_req_t* req) {
+    char query[96] = {0};
+    char val[16] = {0};
+    int value = -1;
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "value", val, sizeof(val)) == ESP_OK) {
+            value = atoi(val);
+        }
+    }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    if (value < 0) {
+        return httpd_resp_send(req, "{\"ok\":false}", HTTPD_RESP_USE_STRLEN);
+    }
+    DfySetVolume(value);
+    ESP_LOGI(TAG, "http volume=%d", value);
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
 static bool StaConnected() {
     wifi_ap_record_t ap = {};
     return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
@@ -157,6 +179,12 @@ static void StartServer() {
     standby.method = HTTP_GET;
     standby.handler = StandbyHandler;
     httpd_register_uri_handler(s_server, &standby);
+
+    httpd_uri_t volume = {};
+    volume.uri = "/api/volume";
+    volume.method = HTTP_GET;
+    volume.handler = VolumeHandler;
+    httpd_register_uri_handler(s_server, &volume);
 
     ESP_LOGI(TAG, "http server on :80");
     // 关掉 WiFi 省电：默认 PS_MIN_MODEM 会给下行包带来 100~300ms 抖动，

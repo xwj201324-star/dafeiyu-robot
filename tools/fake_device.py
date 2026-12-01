@@ -37,6 +37,7 @@ STATE = {
     "wake_until": 0.0,        # 板子自到期（对应固件的 timeout 参数）
     "status": "Idle",
     "listening_until": 0.0,
+    "volume": 60,             # 当前音量（对应固件的 output_volume）
     "boot": time.time(),
 }
 LOCK = threading.Lock()
@@ -82,6 +83,7 @@ class Handler(BaseHTTPRequestHandler):
                     "wifi_rssi": -48,
                     "pwm_l": 0,
                     "pwm_r": 0,
+                    "vol": STATE["volume"],
                 })
             return
         if u.path == "/api/standby":
@@ -100,6 +102,12 @@ class Handler(BaseHTTPRequestHandler):
                     on = str(q.get("enabled", "0")) == "1"
                     STATE["wake_enabled"] = 1 if on else 0
                     STATE["wake_until"] = time.time() + int(q.get("timeout", 1200)) if on else 0.0
+                self._send({"ok": True})
+            return
+        if u.path == "/api/volume":
+            with LOCK:
+                if "value" in q:
+                    STATE["volume"] = max(0, min(100, int(q["value"])))
                 self._send({"ok": True})
             return
         if u.path == "/reset":

@@ -138,6 +138,28 @@ void DfyStandbyNow() {
     });
 }
 
+// ---------------------------------------------------------------- 音量
+// 直接调音频编解码器的音量（ES8311 自己的输出音量），改完会立刻生效，
+// 正在说话时也能马上变。SetOutputVolume 内部已经写 NVS，所以重启也记得。
+//
+// 注意：每次调用都写一次 NVS。前端必须在**松手时**发（change 而不是 input），
+// 否则拖一次滑条会写几十次 flash —— 这是能真把 flash 写坏的操作。
+void DfySetVolume(int value) {
+    if (value < 0) value = 0;
+    if (value > 100) value = 100;
+    ESP_LOGI(TAG, "remote volume -> %d", value);
+    Application::GetInstance().Schedule([value]() {
+        auto codec = Board::GetInstance().GetAudioCodec();
+        if (codec == nullptr) {
+            return;
+        }
+        if (codec->output_volume() == value) {   // 同值就别写 NVS 了
+            return;
+        }
+        codec->SetOutputVolume(value);
+    });
+}
+
 
 // ---------------------------------------------------------------- telemetry
 void DfyTelemetryJson(char* out, size_t len) {
@@ -212,11 +234,20 @@ void DfyTelemetryJson(char* out, size_t len) {
 
     uint32_t uptime_s = (uint32_t)(now / 1000000LL);
 
+    // 当前音量（板子真值，网页显示以它为准）
+    int vol = 0;
+    {
+        auto codec = Board::GetInstance().GetAudioCodec();
+        if (codec != nullptr) {
+            vol = codec->output_volume();
+        }
+    }
+
     snprintf(out, len,
              "{\"status\":\"%s\",\"emotion\":\"%s\",\"uptime\":%u,\"mem\":%.1f,"
-             "\"rssi\":%d,\"pwm_l\":%d,\"pwm_r\":%d,\"wk\":%d,\"wkr\":%d}",
+             "\"rssi\":%d,\"pwm_l\":%d,\"pwm_r\":%d,\"wk\":%d,\"wkr\":%d,\"vol\":%d}",
              status, emotion, (unsigned)uptime_s, mem_pct, rssi, pwm_l, pwm_r,
-             DfyWakeEnabled() ? 1 : 0, DfyWakeRemainSec());
+             DfyWakeEnabled() ? 1 : 0, DfyWakeRemainSec(), vol);
 }
 
 static void EmitTelemetry() {
@@ -285,6 +316,13 @@ static void HandleCommand(const char* line) {
         }
         if (strcmp(type, "standby") == 0) {
             DfyStandbyNow();
+            return;
+        }
+        if (strcmp(type, "volume") == 0) {
+            int value = 0;
+            if (JsonInt(line, "value", &value)) {
+                DfySetVolume(value);
+            }
             return;
         }
     }

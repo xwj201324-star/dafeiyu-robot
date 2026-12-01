@@ -563,9 +563,11 @@ ALIAS = {
     "pwm": "pwm", "up": "uptime", "st": "status", "emo": "emotion",
     # 唤醒授权（固件 V1.1 起回报）：wk=语音唤醒是否生效, wkr=板子自到期还剩几秒
     "wk": "wake_enabled", "wkr": "wake_remain",
+    # 音量（固件 V1.1 起回报）：板子当前输出音量 0-100
+    "vol": "volume",
 }
 NUM_KEYS = {"voltage", "distance", "wifi_rssi", "memory_usage", "latency", "uptime",
-            "pwm_l", "pwm_r", "pwm", "wake_enabled", "wake_remain"}
+            "pwm_l", "pwm_r", "pwm", "wake_enabled", "wake_remain", "volume"}
 
 
 def _finish(out: dict) -> dict:
@@ -889,6 +891,10 @@ def build_frame(logs):
             WAKE["board_ts"] = now
             if "wake_remain" in src_wake:
                 WAKE["board_remain"] = int(src_wake["wake_remain"])
+        # 音量同理：网页显示的是板子真实用的音量，不是我们以为的
+        if "volume" in src_wake:
+            frame["volume"] = int(src_wake["volume"])
+    frame.setdefault("volume", None)
     frame["wake"] = wake_public()
 
     # ---- 电压：用物理模型算，不再随机游走（绝对值是模型，形状是真的）----
@@ -1098,8 +1104,8 @@ _OWNER_ONLY = {"/api/kick", "/api/sessions",
                "/api/replay", "/api/replay/stop",
                "/api/brownouts",
                # 语音唤醒授权 =「这段时间允许别人叫醒它」，只有主人能给；
-               # standby = 让它闭嘴回待机，同理
-               "/api/wake", "/api/wake/now", "/api/standby"}
+               # standby = 让它闭嘴回待机；volume = 调音量。同理只有主人能动
+               "/api/wake", "/api/wake/now", "/api/standby", "/api/volume"}
 _LOCAL_IPS = {"127.0.0.1", "::1"}
 
 # 密码的持久化位置：auth.json（放在项目根，**已在 .gitignore 里**，绝不进版本库）
@@ -1561,6 +1567,51 @@ async def standby_api(request: Request):
     if getattr(request.state, "role", "none") != "owner":
         return JSONResponse({"ok": False, "error": "只有主人能叫它待机"}, status_code=403)
     return await device_standby(_client_ip(request))
+
+
+# ---------------------------------------------------------------- 音量
+class VolumeIn(BaseModel):
+    value: int = 70
+
+
+async def device_set_volume(value: int, by: str = "") -> dict:
+    """调板子的输出音量。0-100，板子自己会存 NVS，重启也记得。
+
+    ★ 前端必须在**松手时**发（change 而不是 input）：固件每次 SetOutputVolume 都写一次
+    NVS，拖一次滑条发几十个请求等于写几十次 flash —— 那是真能把 flash 写坏的操作。
+    这里也加了一层：值没变化时后端直接返回，不会重复下发。
+    """
+    value = max(0, min(100, int(value)))
+    if LAST_FRAME.get("volume") == value:
+        return {"ok": True, "sent": False, "confirmed": True, "value": value,
+                "volume": value, "error": "", "unchanged": True}
+    sent = await _board_send({"type": "volume", "value": value})
+    confirmed = False
+    if sent:
+        for _ in range(8):                       # 最多等 2 秒回执
+            await asyncio.sleep(0.25)
+            if LAST_FRAME.get("volume") == value:
+                confirmed = True
+                break
+    if sent:
+        log.info("音量 → %d%%（%s，%s）", value, by or "主人",
+                 "板子已确认" if confirmed else "板子未确认")
+    return {"ok": bool(sent and confirmed), "sent": sent, "confirmed": confirmed,
+            "value": value, "volume": LAST_FRAME.get("volume"),
+            "error": "" if sent else WAKE["error"]}
+
+
+@app.get("/api/volume")
+async def volume_get(request: Request):
+    return {"ok": True, "owner": getattr(request.state, "role", "none") == "owner",
+            "volume": LAST_FRAME.get("volume"), "online": wake_online()}
+
+
+@app.post("/api/volume")
+async def volume_set(body: VolumeIn, request: Request):
+    if getattr(request.state, "role", "none") != "owner":
+        return JSONResponse({"ok": False, "error": "只有主人能调音量"}, status_code=403)
+    return await device_set_volume(body.value, _client_ip(request))
 
 
 class ControlIn(BaseModel):

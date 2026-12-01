@@ -40,4 +40,9 @@ void DfyStandbyNow();
 bool DfyWakeEnabled();      // application.cc 用它拦唤醒词
 int DfyWakeRemainSec();     // 遥测里的 wkr
 
+// 音量：{"type":"volume","value":0..100}（WiFi 走 /api/volume?value=N）
+// 实际调的是 AudioCodec::SetOutputVolume()，它会顺手存 NVS（键 output_volume），
+// 所以掉电重启也记得 —— 不需要我们再存一份。
+void DfySetVolume(int value);
+
 #endif  // __SERIAL_BRIDGE_H__

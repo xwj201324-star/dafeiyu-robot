@@ -54,6 +54,12 @@ def main():
     st = call(BACKEND + "/api/wake")
     grant = int(st.get("grant") or 0)
     check("后端在线且是主人身份", st.get("ok") and st.get("owner") is True, st.get("role"))
+    # ★ 必须真正连到替身（wifi=127.0.0.1:8111）。真板子插着 USB 时，_board_send 会优先走
+    #   串口把命令发给真板子，替身这边什么都收不到 —— 测试会"半对半错"，最容易骗自己。
+    if st.get("online") != "wifi":
+        print("  中止：后端现在走的是 %r 通道，不是替身。" % st.get("online"))
+        print("        跑这一套之前请先停掉后端、把 USB 拔掉（或者让 device.json 指向替身且真板子不在线）。")
+        return 2
     check("后端能看到假设备（online=wifi）", st.get("online") == "wifi", st.get("online"))
     check("板子回报的初始状态是关", st.get("board") in (False, 0, None), st.get("board"))
     if grant > 60:
@@ -79,6 +85,17 @@ def main():
     check("待机命令发出去了", r.get("ok") is True, "sent=%s err=%s" % (r.get("sent"), r.get("error")))
     check("设备确实回到待机", r.get("asleep") is True, "asleep=%s" % r.get("asleep"))
     check("待机不影响授权状态", r["wake"]["enabled"] is True, r["wake"]["enabled"])
+
+    print("== 2c. 音量调节 ==")
+    call(BACKEND + "/api/volume", {"value": 60})
+    r = call(BACKEND + "/api/volume", {"value": 35})
+    check("调音量成功且板子回执", r.get("ok") is True and r.get("confirmed") is True,
+          "ok=%s confirmed=%s 板子报回=%s" % (r.get("ok"), r.get("confirmed"), r.get("volume")))
+    check("板子实际音量已变", call(FAKE + "/state").get("volume") == 35,
+          call(FAKE + "/state").get("volume"))
+    r2 = call(BACKEND + "/api/volume", {"value": 35})
+    check("同值重复发不会重复下发（保护 flash）", r2.get("unchanged") is True and r2.get("sent") is False,
+          "unchanged=%s sent=%s" % (r2.get("unchanged"), r2.get("sent")))
 
     print("== 3. 授权到期，后端自动收回 ==")
     ok, took = wait_for(lambda: call(BACKEND + "/api/wake").get("enabled") is False, grant + 12)

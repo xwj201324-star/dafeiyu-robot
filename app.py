@@ -1053,6 +1053,24 @@ _LOCAL_IPS = {"127.0.0.1", "::1"}
 AUTH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auth.json")
 
 
+def _gen_password(n: int = 10) -> str:
+    """随机密码：去掉容易看错的 0/O/1/l/I，保证手输不出错"""
+    alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(n))
+
+
+def _init_auth_file() -> int:
+    """生成 auth.json：主密码 + 访客密码都是随机的，打印出来给用户存一份"""
+    cfg = {"owner": _gen_password(), "guest": _gen_password()}
+    with open(AUTH_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    print("已生成 auth.json（放在项目根，不进版本库）：")
+    print("  主密码（你自己用，全权限）:", cfg["owner"])
+    print("  访客密码（发给朋友，可被踢）:", cfg["guest"])
+    print("重启后端生效。两个密码也会显示在你电脑的网页上。")
+    return 0
+
+
 def _load_auth_file() -> None:
     global AUTH_PASSWORD, AUTH_GUEST_PASSWORD, GUEST_MAX_SPEED
     if not os.path.isfile(AUTH_FILE):
@@ -1552,9 +1570,19 @@ async def ws_endpoint(ws: WebSocket):
 
 @app.get("/api/auth")
 async def auth_info(request: Request):
-    """登录层用它决定：要不要显示密码框 / 当前是什么角色"""
-    return {"ok": True, "required": auth_enabled(), "role": request.state.role,
-            "guest_max_speed": GUEST_MAX_SPEED}
+    """登录层用它决定：要不要显示密码框 / 当前是什么角色
+
+    `required` 的语义是「**这条连接还需要登录吗**」，不是「有没有开密码」：
+    本机（127.0.0.1）和已登录的设备都会拿到 false，页面直接打开，不弹登录框。
+    主人还能额外拿到两个密码明文（用来发给朋友），访客拿不到。
+    """
+    role = request.state.role
+    out = {"ok": True, "required": auth_enabled() and role == "none",
+           "role": role, "guest_max_speed": GUEST_MAX_SPEED}
+    if auth_enabled() and role == "owner":
+        out["owner_password"] = AUTH_PASSWORD
+        out["guest_password"] = AUTH_GUEST_PASSWORD
+    return out
 
 
 @app.post("/api/login")
@@ -1583,8 +1611,9 @@ async def login(body: LoginIn, request: Request):
     _LOGIN_FAILS.pop(ip, None)
     s = _new_session(ip, role, request.headers.get("user-agent", ""))
     resp = JSONResponse({"ok": True, "token": s["token"], "role": role})
-    # 同时种 cookie：这样 WebSocket 握手也会自动带上 token，前端不用额外处理
-    resp.set_cookie("dfy_sid", s["token"], httponly=True, samesite="lax", max_age=12 * 3600)
+    # 同时种 cookie：WebSocket 握手和 location.href 下载都会自动带上。
+    # 30 天 = "记住这台设备"，你自己手机只输一次；朋友用别人的设备仍然要输。
+    resp.set_cookie("dfy_sid", s["token"], httponly=True, samesite="lax", max_age=30 * 24 * 3600)
     log.info("登录成功：%s（%s）", ip, "主人" if role == "owner" else "访客")
     return resp
 
@@ -1673,8 +1702,12 @@ if __name__ == "__main__":
     ap.add_argument("--password", default=os.environ.get("DFY_PASSWORD", ""),
                     help="主人密码。设了才启用登录（手机/客人访问要输）；本机永远免登录")
     ap.add_argument("--guest-password", default=os.environ.get("DFY_GUEST_PASSWORD", ""),
-                    help="访客密码。用它可以登录，但速度被限在 40%%、且可被主人踢下线")
+                    help="访客密码。用它可以登录，但权限受限于访客角色")
+    ap.add_argument("--init-auth", action="store_true",
+                    help="生成随机密码并写入 auth.json，然后退出（不启动服务）")
     args = ap.parse_args()
+    if args.init_auth:
+        raise SystemExit(_init_auth_file())
     PORT_HINT = args.port
     _load_auth_file()                       # 先读文件（看护重启后靠它）
     if args.password:                       # 命令行显式给了就覆盖文件

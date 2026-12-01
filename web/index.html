@@ -1908,6 +1908,20 @@
         if (d && typeof d.guest_max_speed === 'number' && d.guest_max_speed > 0) {
           GUEST_CAP = Math.max(10, Math.min(100, d.guest_max_speed));
         }
+        /* 主人专属：把随机密码显示出来（后端只对 owner 返回这两个字段）。
+           密码字符集是 [a-z0-9]，不含引号/尖括号，拼进 innerHTML 是安全的。 */
+        if (d && (d.guest_password || d.owner_password) && !document.getElementById('dfyPwBox')) {
+          var pwBox = document.createElement('div');
+          pwBox.id = 'dfyPwBox';
+          pwBox.style.cssText = 'margin-top:10px;padding:8px 10px;border:1px solid rgba(0,229,255,.35);' +
+            'border-radius:8px;font-size:12px;line-height:1.9;word-break:break-all;';
+          pwBox.innerHTML =
+            (d.guest_password ? '<div>访客密码：<b style="letter-spacing:1px">' + d.guest_password + '</b></div>' : '') +
+            (d.owner_password ? '<div>主密码：<b style="letter-spacing:1px">' + d.owner_password + '</b></div>' : '') +
+            '<div style="opacity:.6">朋友用访客密码登录；你本机免登录</div>';
+          var pwHost = document.getElementById('ctlDock');
+          (pwHost || document.body).appendChild(pwBox);
+        }
         if (res.status === 200 && d.required === true) {
           AUTH.required = true;
           if (AUTH.token) {

@@ -1563,14 +1563,17 @@ async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     HUB.clients.add(ws)
     peer = ws.client.host if ws.client else "?"
-    log.info("前端已连接（%s），当前在线 %d 个", peer, len(HUB.clients))
+    # 访客拿不到聊天历史（那是主人的对话内容），日志可以给（是操作反馈，不含隐私）
+    is_guest = auth_enabled() and _role_of(ws) == "guest"
+    log.info("前端已连接（%s），当前在线 %d 个，角色=%s",
+             peer, len(HUB.clients), "访客" if is_guest else "主人")
     try:
         await ws.send_json({
             "type": "hello",
             "mode": LAST_FRAME.get("mode", "sim"),
             "logs": LOG_BUFFER.tail(40),
             "snapshot": LAST_FRAME,
-            "chat": list(CHAT_HISTORY),
+            "chat": [] if is_guest else list(CHAT_HISTORY),
         })
         while True:
             await ws.receive_text()

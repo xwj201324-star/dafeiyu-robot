@@ -2040,6 +2040,577 @@
 })();
 </script>
 
+<script id="wake-js">
+/*
+  [WAKE 1.0] 语音唤醒授权卡片（仅 role=owner 渲染）
+  ---------------------------------------------------------------------------
+  为什么放在 body 第一段（紧接 auth-js）：这里要包一层 window.WebSocket，
+  才能「旁听」后端推来的 {type:"wake"} 帧；主脚本在文件靠后位置就会
+  创建遥测 socket，装晚了第一根连接就漏掉了。DOM 相关的活全部等
+  DOMContentLoaded 再做，所以放前面无害。
+
+  与后端只打这四组接口（不加新接口）：
+    GET  /api/wake           读状态
+    POST /api/wake           {enabled:true|false} 授权 / 取消
+    POST /api/wake/now       叫醒一次
+    POST /api/standby        一键待机
+  四个都是仅主人；本脚本在 role !== "owner" 时不建 DOM、也一个都不发。
+
+  授权只发一次：拿到 /api/auth 的 owner 后 POST {enabled:true} 一次即止。
+  轮询、WS 重连、窗口 focus 一律不重发，否则 20 分钟会被无限续期。
+  倒计时以服务端为准：本地每秒递减，15 秒 GET 校准一次，WS 的 wake 帧直接采纳。
+*/
+(function () {
+  'use strict';
+
+  var MOUNT_ID = 'wakeMount';
+  var TOKEN_KEY = 'dfy_token';            // 与鉴权层同一个 key（只读，不写）
+  var CALIB_MS = 15000;                   // 校准间隔
+  var NOW_LIMIT = 2500;                   // 「叫醒一次」loading 上限
+  var SLEEP_LIMIT = 6000;                 // 「一键待机」loading 上限（后端会补发最多 3 次）
+
+  var S = {
+    mounted: false,
+    granted: false,        // 本次页面加载是否已经发过那一次授权 POST
+    loaded: false,         // 是否已经拿到过一份服务端状态（没拿到前状态行显示「读取中」）
+    busySet: false,
+    busyNow: false,
+    busySleep: false,
+    flash: null,           // {text, kind, until} 操作反馈，压过状态行若干秒
+    foldPref: null,        // null=跟随视口；true=手动展开；false=手动收起
+    tick: null,
+    calib: null,
+    wake: { enabled: false, remain: 0, online: '', confirmed: false, error: '' }
+  };
+
+  var els = {};
+  var mqPad = (window.matchMedia ? window.matchMedia('(orientation:landscape) and (max-height:560px)') : null);
+
+  function $(id) { return document.getElementById(id); }
+  function pad2(n) { n = Math.max(0, Math.floor(n)); return n < 10 ? '0' + n : '' + n; }
+  function mmss(s) {
+    s = Math.max(0, Math.round(Number(s) || 0));
+    var m = Math.floor(s / 60);
+    if (m > 99) m = 99;
+    return pad2(m) + ':' + pad2(s % 60);
+  }
+  function whenReady(fn) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn, { once: true });
+    else fn();
+  }
+
+  /* ===================== 1. WS 旁听（不改原有 socket 的任何行为） ===================== */
+  function onFrame(ev) {
+    var m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (!m || typeof m !== 'object') return;
+    if (m.wake && typeof m.wake === 'object') { adopt(m.wake); return; }
+    if (m.type === 'wake') adopt(m.wake || m);
+  }
+
+  var NativeWS = window.WebSocket;
+  if (typeof NativeWS === 'function') {
+    var PatchedWS = function (url, protocols) {
+      var sock = (arguments.length > 1) ? new NativeWS(url, protocols) : new NativeWS(url);
+      try { sock.addEventListener('message', onFrame, false); } catch (e) { /* 忽略 */ }
+      return sock;                       // 构造函数返回对象：外面拿到的就是原生 socket
+    };
+    PatchedWS.prototype = NativeWS.prototype;
+    PatchedWS.CONNECTING = 0;
+    PatchedWS.OPEN = 1;
+    PatchedWS.CLOSING = 2;
+    PatchedWS.CLOSED = 3;
+    try { window.WebSocket = PatchedWS; } catch (e) { /* 忽略 */ }
+  }
+
+  /* ===================== 2. 请求封装 ===================== */
+  function parse(res) {
+    return res.json().catch(function () { return null; }).then(function (d) {
+      return { ok: !!res.ok, status: res.status, d: d };
+    });
+  }
+
+  function api(url, opts) {
+    return window.fetch(url, opts || {}).then(parse);
+  }
+
+  function postJSON(url, body) {
+    return window.fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    }).then(parse);
+  }
+
+  /* /api/auth 在鉴权层里是「不排队」的（它要用来判断要不要登录），
+     所以这里自己把 token 带上，保证登录后重新读到的是真实角色。 */
+  function probeAuth() {
+    var h = {};
+    try {
+      var t = sessionStorage.getItem(TOKEN_KEY);
+      if (t) h['X-DFY-Token'] = t;
+    } catch (e) { /* 隐私模式忽略 */ }
+    return window.fetch('/api/auth', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: h
+    }).then(parse);
+  }
+
+  /* ===================== 3. 状态采纳 ===================== */
+  /* 只覆盖后端真的给了的字段：WS 帧可能是增量，别把 online / confirmed 清成空 */
+  function adopt(w, opts) {
+    if (!w || typeof w !== 'object') return;
+    var keepAuth = !!(opts && opts.keepAuth);
+    var cur = S.wake;
+
+    var enabled = keepAuth ? cur.enabled : (w.enabled === undefined ? cur.enabled : !!w.enabled);
+    var remain;
+    if (keepAuth) remain = cur.remain;
+    else if (w.remain === undefined) remain = cur.remain;
+    else {
+      var r = Number(w.remain);
+      remain = (isFinite(r) && r > 0) ? Math.round(r) : 0;
+    }
+
+    S.wake = {
+      enabled: enabled,
+      remain: remain,
+      online: (w.online === undefined) ? cur.online : (w.online === null ? '' : String(w.online)),
+      confirmed: (w.confirmed === undefined) ? cur.confirmed : !!w.confirmed,
+      error: w.error ? String(w.error) : ''        // error 缺失即视为无错误，避免红字粘住
+    };
+    S.loaded = true;
+    paint();
+  }
+
+  function flash(text, kind, ms) {
+    S.flash = { text: text, kind: kind || '', until: Date.now() + (ms || 6000) };
+    paint();
+  }
+
+  /* ===================== 4. 渲染 ===================== */
+  /* 第一行说「状态」，第二行原样带出后端的 error —— 两条都不许吞 */
+  function statusText() {
+    var w = S.wake;
+    var t, k;
+    if (S.flash && Date.now() < S.flash.until) { t = S.flash.text; k = S.flash.kind; }
+    else if (!S.loaded) { t = '读取中…'; k = ''; }
+    else if (w.online === '') { t = '板子未响应（没通电 / 没连上）'; k = 'warn'; }
+    else if (w.enabled && w.confirmed) { t = '语音唤醒：开 · 剩 ' + mmss(w.remain); k = 'ok'; }
+    else if (w.enabled) { t = '已下发，板子没确认'; k = 'warn'; }
+    else if (w.confirmed) { t = '语音唤醒：关（谁都叫不醒）'; k = ''; }
+    else { t = '语音唤醒：关'; k = ''; }
+    return { t: t, k: k, err: w.error || '' };
+  }
+
+  function paint() {
+    if (!S.mounted || !els.card) return;
+    var w = S.wake;
+    var on = !!w.enabled;
+
+    els.card.classList.toggle('is-on', on);
+    els.sw.classList.toggle('on', on);
+    els.sw.classList.toggle('offline', S.loaded && w.online === '');
+    els.sw.setAttribute('aria-checked', on ? 'true' : 'false');
+    els.sw.setAttribute('aria-label', on ? '语音唤醒已授权，点击关闭' : '语音唤醒未授权，点击授权 20 分钟');
+    els.time.textContent = on ? mmss(w.remain) : '--:--';
+    els.mini.textContent = on ? (mmss(w.remain) + ' · 开') : '关';
+
+    var st = statusText();
+    els.stMain.textContent = st.t;
+    els.stMain.className = 'wk-main' + (st.k ? ' ' + st.k : '');
+    els.stErr.textContent = st.err;
+    els.stErr.hidden = !st.err;
+  }
+
+  /* ===================== 5. 授权 / 取消 ===================== */
+  /* 开：等服务端确认后才显示「开」—— 板子没接时要显示「板子未响应」而不是「已开启」 */
+  function turnOn() {
+    if (S.busySet) return;
+    S.busySet = true;
+    S.wake.error = '';
+    paint();
+
+    var done = false;
+    var to = setTimeout(function () { if (!done) { done = true; S.busySet = false; paint(); } }, 5000);
+    postJSON('/api/wake', { enabled: true }).then(function (res) {
+      if (done) return;
+      done = true; clearTimeout(to); S.busySet = false;
+      var d = res.d || {};
+      if (d.wake) { adopt(d.wake); return; }
+      if (res.ok && d.ok === true) { S.wake.enabled = true; S.wake.error = ''; S.loaded = true; paint(); calibrate(); return; }
+      S.wake.enabled = false;
+      S.wake.error = d.error || ('开启失败（HTTP ' + res.status + '）');
+      S.loaded = true;
+      paint();
+    }).catch(function () {
+      if (done) return;
+      done = true; clearTimeout(to); S.busySet = false;
+      S.wake.enabled = false;
+      S.wake.error = '连不上后端，授权未下发';
+      S.loaded = true;
+      paint();
+    });
+  }
+
+  /* 关：先落界面（要求「点关立刻变关」），失败再退回上一个已知状态并说明原因 */
+  function turnOff() {
+    if (S.busySet) return;
+    var prevOn = S.wake.enabled, prevRemain = S.wake.remain;
+    S.busySet = true;
+    S.wake.enabled = false;
+    S.wake.remain = 0;
+    S.wake.error = '';
+    S.loaded = true;
+    paint();
+
+    var done = false;
+    var to = setTimeout(function () { if (!done) { done = true; S.busySet = false; paint(); } }, 5000);
+    postJSON('/api/wake', { enabled: false }).then(function (res) {
+      if (done) return;
+      done = true; clearTimeout(to); S.busySet = false;
+      var d = res.d || {};
+      if (d.wake) { adopt(d.wake); return; }
+      if (res.ok && d.ok === true) { paint(); calibrate(); return; }
+      S.wake.enabled = prevOn;
+      S.wake.remain = prevRemain;
+      S.wake.error = d.error || ('关闭失败（HTTP ' + res.status + '）');
+      paint();
+    }).catch(function () {
+      if (done) return;
+      done = true; clearTimeout(to); S.busySet = false;
+      S.wake.enabled = prevOn;
+      S.wake.remain = prevRemain;
+      S.wake.error = '关闭失败：连不上后端';
+      paint();
+    });
+  }
+
+  function toggleWake() {
+    if (S.busySet) return;
+    if (S.wake.enabled) turnOff(); else turnOn();
+  }
+
+  /* ===================== 6. 叫醒一次 / 一键待机 ===================== */
+  function act(kind) {
+    var isNow = (kind === 'now');
+    var busyKey = isNow ? 'busyNow' : 'busySleep';
+    if (S[busyKey]) return;
+
+    var btn = isNow ? els.now : els.sleep;
+    var limit = isNow ? NOW_LIMIT : SLEEP_LIMIT;
+    var idle = isNow ? '叫醒一次' : '一键待机';
+    var verb = isNow ? '叫醒' : '待机';
+
+    S[busyKey] = true;
+    btn.disabled = true;
+    btn.textContent = (isNow ? '叫醒中…' : '待机中…');
+
+    var done = false;
+    var to = setTimeout(finish, limit);
+    function finish() {
+      if (done) return;
+      done = true;
+      clearTimeout(to);
+      S[busyKey] = false;
+      btn.disabled = false;
+      btn.textContent = idle;
+    }
+
+    postJSON(isNow ? '/api/wake/now' : '/api/standby', {}).then(function (res) {
+      finish();
+      var d = res.d || {};
+      /* 待机不改授权状态：即使返回里带了 wake，也不让开关跟着动 */
+      if (d.wake) adopt(d.wake, isNow ? null : { keepAuth: true });
+      if (!res.ok) {
+        flash(d.error || (verb + '失败（HTTP ' + res.status + '）'), 'bad', 8000);
+        return;
+      }
+      if (isNow) {
+        if (d.woke === true) flash('已叫醒', 'ok', 8000);
+        else if (d.ok === true) flash('已下发，板子没反应', 'warn', 8000);
+        else flash(d.error || '已下发，板子没反应', 'warn', 8000);
+      } else {
+        if (d.asleep === true) flash('已回待机', 'ok', 8000);
+        else if (d.ok === true) flash('已下发，板子没反应', 'warn', 8000);
+        else flash(d.error || '已下发，板子没反应', 'warn', 8000);
+      }
+    }).catch(function () {
+      finish();
+      flash(verb + '失败：连不上后端', 'bad', 8000);
+    });
+  }
+
+  /* ===================== 7. 倒计时与校准 ===================== */
+  function calibrate() {
+    if (!S.mounted) return;
+    api('/api/wake', { cache: 'no-store' }).then(function (res) {
+      var d = res.d;
+      if (!res.ok || !d) return;
+      adopt(d.wake || d);
+    }).catch(function () { /* 断网：保持上一次的状态，不清空 */ });
+  }
+
+  function startTimers() {
+    stopTimers();
+    S.tick = setInterval(function () {
+      if (!S.mounted) return;
+      var w = S.wake;
+      if (!w.enabled || w.remain <= 0) return;
+      w.remain -= 1;
+      if (w.remain <= 0) {            // 20 分钟到：自己变关（下一个校准帧会拿到服务端的真值）
+        w.remain = 0;
+        w.enabled = false;
+      }
+      paint();
+    }, 1000);
+    S.calib = setInterval(function () {
+      if (!S.mounted || document.hidden) return;
+      calibrate();
+    }, CALIB_MS);
+  }
+
+  function stopTimers() {
+    if (S.tick) { clearInterval(S.tick); S.tick = null; }
+    if (S.calib) { clearInterval(S.calib); S.calib = null; }
+  }
+
+  /* 打开页面即授权：只此一次，任何重连 / focus / 轮询都不重发 */
+  function grantOnce() {
+    if (S.granted) return;
+    S.granted = true;
+    S.busySet = true;
+    paint();
+
+    var done = false;
+    var to = setTimeout(function () { if (!done) { done = true; S.busySet = false; paint(); } }, 6000);
+    postJSON('/api/wake', { enabled: true }).then(function (res) {
+      if (done) return;
+      done = true; clearTimeout(to); S.busySet = false;
+      var d = res.d || {};
+      if (d.wake) { adopt(d.wake); return; }
+      if (res.ok && d.ok === true) { adopt({ enabled: true }); calibrate(); return; }
+      adopt({ enabled: false, error: d.error || ('授权失败（HTTP ' + res.status + '）') });
+    }).catch(function () {
+      if (done) return;
+      done = true; clearTimeout(to); S.busySet = false;
+      adopt({ enabled: false, error: '连不上后端，授权未下发' });
+    });
+  }
+
+  /* ===================== 8. 位置：吸附在遥控面板正上方 ===================== */
+  function applyFold() {
+    if (!els.card) return;
+    var auto = !!(mqPad && mqPad.matches);       // 掌机模式：默认收起，把屏幕留给驾驶
+    var min = (S.foldPref === null) ? auto : S.foldPref;
+    els.card.classList.toggle('is-min', min);
+    if (els.fold) {
+      els.fold.setAttribute('aria-expanded', min ? 'false' : 'true');
+      els.fold.title = min ? '展开（显示开关与两个按钮）' : '收起';
+    }
+  }
+
+  function place() {
+    var card = els.card;
+    if (!card) return;
+    var dock = $('ctlDock');
+    var r = null;
+    try { r = dock ? dock.getBoundingClientRect() : null; } catch (e) { r = null; }
+
+    var shown = !!(r && r.width > 60 && r.height > 24);
+    if (shown) {
+      var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      var dw = Math.round(r.width);
+      card.style.right = Math.max(6, Math.round(vw - r.right)) + 'px';
+      card.style.bottom = Math.max(8, Math.round(vh - r.top + 8)) + 'px';
+      /* 只有「窄条右侧栏」才跟着它的宽度走；掌机模式那条通栏横条不跟（会变成 600px 的巨卡） */
+      card.style.width = (dw >= 120 && dw <= 300) ? (Math.min(268, Math.max(186, dw)) + 'px') : '';
+      /* 窗口很矮时（比如把浏览器拖成 800×600），上面放不下整张卡：限高并允许内部滚动，
+         宁可滚动也不要顶到屏幕外面去 */
+      card.style.maxHeight = '';
+      card.style.overflowY = '';
+      var avail = Math.round(r.top - 16);
+      if (avail > 0 && avail < card.offsetHeight) {
+        card.style.maxHeight = avail + 'px';
+        card.style.overflowY = 'auto';
+      }
+    } else {
+      /* 竖屏浮层没打开：回到样式表里的「贴圆钮」位置 */
+      card.style.right = '';
+      card.style.bottom = '';
+      card.style.width = '';
+    }
+    applyFold();
+  }
+
+  /* ===================== 9. 建 / 拆 ===================== */
+  function build() {
+    if (els.card) return;
+    var host = $(MOUNT_ID) || document.body;
+
+    var card = document.createElement('section');
+    card.className = 'wake-card';
+    card.id = 'wakeCard';
+    card.setAttribute('aria-label', '语音唤醒');
+    card.innerHTML =
+      '<div class="wk-head">' +
+        '<span class="wk-title">语音唤醒</span>' +
+        '<span class="wk-mini" id="wkMini">关</span>' +
+        '<button class="wk-fold" id="wkFold" type="button" aria-expanded="true" aria-label="收起或展开"></button>' +
+      '</div>' +
+      '<div class="wk-body">' +
+        '<div class="wk-row">' +
+          '<span class="wk-lb">授权</span>' +
+          '<button class="wk-sw" id="wkSw" type="button" role="switch" aria-checked="false"></button>' +
+          '<span class="wk-time" id="wkTime">--:--</span>' +
+        '</div>' +
+        '<div class="wk-acts">' +
+          '<button class="wk-btn wk-now" id="wkNow" type="button">叫醒一次</button>' +
+          '<button class="wk-btn wk-sleep" id="wkSleep" type="button">一键待机</button>' +
+        '</div>' +
+        '<div class="wk-status" id="wkStatus" role="status" aria-live="polite">' +
+          '<span class="wk-main">读取中…</span>' +
+          '<span class="wk-err" id="wkErr" hidden></span>' +
+        '</div>' +
+      '</div>';
+    host.appendChild(card);
+
+    els.card = card;
+    els.sw = card.querySelector('#wkSw');
+    els.time = card.querySelector('#wkTime');
+    els.now = card.querySelector('#wkNow');
+    els.sleep = card.querySelector('#wkSleep');
+    els.st = card.querySelector('#wkStatus');
+    els.stMain = card.querySelector('#wkStatus .wk-main');
+    els.stErr = card.querySelector('#wkErr');
+    els.mini = card.querySelector('#wkMini');
+    els.fold = card.querySelector('#wkFold');
+
+    /* 开关本体里放一个小圆点做把手（纯装饰，不接收事件） */
+    var knob = document.createElement('i');
+    knob.setAttribute('aria-hidden', 'true');
+    els.sw.appendChild(knob);
+
+    els.sw.addEventListener('click', toggleWake);
+    els.now.addEventListener('click', function () { act('now'); });
+    els.sleep.addEventListener('click', function () { act('standby'); });
+    els.fold.addEventListener('click', function () {
+      /* foldPref 记的是「想要收起」，所以取反 */
+      S.foldPref = !els.card.classList.contains('is-min');
+      applyFold();
+    });
+  }
+
+  function mount() {
+    if (S.mounted) return;
+    whenReady(function () {
+      if (S.mounted) return;
+      build();
+      S.mounted = true;
+      place();
+      startTimers();
+      grantOnce();
+    });
+  }
+
+  function unmount() {
+    stopTimers();
+    S.mounted = false;
+    S.flash = null;
+    if (els.card && els.card.parentNode) els.card.parentNode.removeChild(els.card);
+    els = {};
+  }
+
+  /* ===================== 10. 角色判定（只认 /api/auth） ===================== */
+  var probeTries = 0;
+  function probe() {
+    probeAuth().then(function (res) {
+      var d = res.d;
+      if (!res.ok || !d) { retryProbe(); return; }      // 后端刚起 / 瞬时失败：稍后再问，别一次失败就永久没卡
+      var role = String(d.role || 'none');
+      /* 契约里主人是 "owner"；"operator" 是鉴权层内部归一化后的写法，一并认下 */
+      var owner = (role === 'owner' || role === 'operator');
+      if (!owner) { if (S.mounted) unmount(); return; }  // 非主人：连重试都不做
+      probeTries = 0;
+      mount();
+    }).catch(retryProbe);
+  }
+
+  function retryProbe() {
+    if (S.mounted || probeTries >= 4) return;
+    probeTries += 1;
+    setTimeout(probe, probeTries * 1500);
+  }
+
+  var probeTimer = null;
+  function queueProbe() {
+    if (probeTimer) clearTimeout(probeTimer);
+    probeTimer = setTimeout(function () { probeTimer = null; probe(); }, 350);
+  }
+
+  /* 登录 / 退出 / 切角色都会改 body 上的角色类：借这个信号重新判一次角色，
+     不轮询 /api/auth，也不碰鉴权层的任何变量。 */
+  var lastSig = null;
+  function bodySig() {
+    var c = document.body.classList;
+    return (c.contains('is-guest') ? 'g' : '') +
+           (c.contains('is-operator') ? 'o' : '') +
+           (c.contains('auth-on') ? 'a' : '') +
+           (c.contains('role-viewer') ? 'v' : '');
+  }
+  function onBodyClass() {
+    var sig = bodySig();
+    if (sig === lastSig) { if (S.mounted) place(); return; }
+    lastSig = sig;
+    if (S.mounted) place();
+    queueProbe();
+  }
+
+  /* ===================== 11. 启动 ===================== */
+  if (document.body) {
+    new MutationObserver(onBodyClass).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  }
+  lastSig = document.body ? bodySig() : null;
+
+  window.addEventListener('resize', function () { if (S.mounted) place(); });
+  window.addEventListener('orientationchange', function () { setTimeout(function () { if (S.mounted) place(); }, 260); });
+  window.addEventListener('load', function () { if (S.mounted) place(); });
+  if (mqPad && mqPad.addEventListener) mqPad.addEventListener('change', function () { applyFold(); place(); });
+
+  /* 遥控面板高度会变（折叠 / 诊断行换行 / 录制行出现）：跟着挪，别压住它 */
+  var placeTimer = null;
+  function watchDock() {
+    var dock = $('ctlDock');
+    if (!dock || dock.getAttribute('data-wake') === '1') return;
+    dock.setAttribute('data-wake', '1');
+    new MutationObserver(function () {
+      if (!S.mounted) return;
+      if (placeTimer) return;
+      placeTimer = setTimeout(function () { placeTimer = null; if (S.mounted) place(); }, 400);
+    }).observe(dock, { childList: true, subtree: true, characterData: true, attributes: true });
+  }
+
+  probe();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watchDock, { once: true });
+  else watchDock();
+  setTimeout(watchDock, 1200);
+
+  /* 首屏断网（后端还没起 / 手机刚连上 WiFi）：连接一恢复就再问一次角色 */
+  whenReady(function () {
+    var box = $('connBox');
+    if (!box) return;
+    var t = null;
+    new MutationObserver(function () {
+      if (S.mounted || t) return;
+      if (box.getAttribute('data-state') !== 'connected') return;
+      t = setTimeout(function () { t = null; if (!S.mounted) probe(); }, 400);
+    }).observe(box, { attributes: true, attributeFilter: ['data-state'] });
+  });
+})();
+</script>
+
 <!--
   ==================================================================================
   【小白必读 · 二：这个页面由哪几块组成？】
@@ -3926,6 +4497,8 @@
      [控制台扩展] 速度调节 / 急停 / 键盘开车 / 大白话诊断
      独立模块，不依赖上面那段脚本；整段删掉也不影响原有功能。
      ====================================================================== -->
+<div id="wakeMount"></div>
+
 <div class="ctldock" id="ctlDock">
   <div class="ctldock-title">遥控面板<span>REMOTE</span></div>
 
@@ -6344,6 +6917,168 @@ body.guest-solo #ctlDock .ctl-warn{
   }
 })();
 </script>
+
+<!-- ======================================================================
+     [语音唤醒 · WAKE 1.0]  2026-12-01
+     作用：主人（role=owner）专享的授权卡片 —— 板子本地的唤醒词不认人，
+           改成「默认叫不醒，主人授权 20 分钟」。
+     权限：只读 /api/auth 的 role；role !== owner 时这张卡不存在，
+           也一个接口都不发（访客调这四个接口后端一律 403）。
+     位置：卡片本体由 #wakeMount 挂载，脚本按 #ctlDock 的实测位置吸附在
+           遥控面板正上方；遥控面板收起 / 竖屏浮层打开时自动让位。
+     整段删掉即精确回退：<style id="wake-css"> + <script id="wake-js"> + <div id="wakeMount">
+     ====================================================================== -->
+<style id="wake-css">
+/* 挂载点本身不产生盒子，避免在 body 的 flex 列里多出一个 0 高度项 */
+#wakeMount{ display:contents; }
+
+/* ======================= 卡片外壳 ======================= */
+.wake-card{
+  position:fixed;
+  z-index:81;
+  right:16px;
+  bottom:200px;                 /* 兜底值；脚本会按 #ctlDock 的实测位置覆盖 */
+  width:216px;
+  padding:8px 10px 9px;
+  border:1px solid rgba(0,229,255,.30);
+  border-radius:6px;
+  background:linear-gradient(160deg, rgba(9,14,21,.985), rgba(5,8,13,.975));
+  box-shadow:0 0 22px rgba(0,229,255,.13), 0 0 0 1px rgba(0,0,0,.55) inset;
+  font-family:var(--mono);
+  font-size:11px;
+  color:#c6d8e8;
+  -webkit-tap-highlight-color:transparent;
+}
+.wake-card[hidden]{ display:none !important; }
+
+/* ======================= 标题行 ======================= */
+.wk-head{ display:flex; align-items:center; gap:6px; margin-bottom:6px; }
+.wk-title{
+  flex:1 1 auto; min-width:0;
+  font-size:10.5px; font-weight:700; letter-spacing:1.4px;
+  color:var(--cy); text-shadow:0 0 12px rgba(0,229,255,.45);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.wk-mini{ display:none; flex:0 0 auto; font-size:9.5px; letter-spacing:.4px; color:#9db0c2; white-space:nowrap; }
+.wake-card.is-on .wk-mini{ color:var(--ok); }
+.wk-fold{
+  flex:0 0 auto; width:22px; height:22px; padding:0; cursor:pointer;
+  display:flex; align-items:center; justify-content:center;
+  font-family:inherit; font-size:9px; line-height:1;
+  color:#8fa4b8; background:rgba(0,229,255,.06);
+  border:1px solid rgba(0,229,255,.24); border-radius:3px;
+}
+.wk-fold:hover{ color:#fff; background:rgba(0,229,255,.18); }
+.wk-fold::before{
+  content:""; width:7px; height:7px; margin-top:-3px;
+  border-right:1.6px solid currentColor; border-bottom:1.6px solid currentColor;
+  transform:rotate(45deg);
+}
+.wake-card.is-min .wk-fold::before{ margin-top:3px; transform:rotate(-135deg); }
+
+/* 收起态：只留标题行（时间挪到标题右边），给矮横屏让地方 */
+.wake-card.is-min{ padding-bottom:7px; }
+.wake-card.is-min .wk-body{ display:none; }
+.wake-card.is-min .wk-mini{ display:inline; }
+
+/* ======================= ① 开关 + 倒计时 ======================= */
+.wk-row{ display:flex; align-items:center; gap:8px; min-height:32px; }
+.wk-lb{ flex:0 0 auto; font-size:9.5px; letter-spacing:.6px; color:#8fa4b8; }
+.wk-time{
+  flex:0 0 auto; margin-left:auto;
+  font-size:14px; font-weight:700; letter-spacing:.5px;
+  color:#4e6274; font-variant-numeric:tabular-nums;
+}
+.wake-card.is-on .wk-time{ color:var(--ok); text-shadow:0 0 14px rgba(34,255,136,.42); }
+
+.wk-sw{
+  position:relative; flex:0 0 auto;
+  width:46px; height:24px; padding:0; cursor:pointer;
+  border-radius:12px; border:1px solid rgba(0,229,255,.34);
+  background:rgba(6,10,16,.92);
+  transition:background .18s, border-color .18s, box-shadow .18s;
+}
+/* 视觉上是 46×24，实际点击区补到 44×44（拇指好按） */
+.wk-sw::after{ content:""; position:absolute; inset:-10px -2px; }
+.wk-sw i{
+  position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%;
+  background:#7f93a6;
+  transition:transform .18s, background .18s, box-shadow .18s;
+}
+.wk-sw.on{ border-color:rgba(34,255,136,.70); background:rgba(34,255,136,.16); box-shadow:0 0 14px rgba(34,255,136,.30); }
+.wk-sw.on i{ transform:translateX(22px); background:var(--ok); box-shadow:0 0 10px rgba(34,255,136,.9); }
+/* 板子没回应：开关开了也标黄，不要让人误以为已经生效 */
+.wk-sw.offline{ border-color:rgba(255,204,51,.55); }
+.wk-sw.offline.on{ border-color:rgba(255,204,51,.72); background:rgba(255,204,51,.14); box-shadow:0 0 14px rgba(255,204,51,.26); }
+.wk-sw.offline.on i{ background:var(--warn); box-shadow:0 0 10px rgba(255,204,51,.85); }
+
+/* ======================= ②③ 两个按钮成对：叫醒在左、待机在右 ======================= */
+.wk-acts{ display:flex; gap:6px; margin-top:7px; }
+.wk-btn{
+  flex:1 1 0; min-width:0; min-height:34px; padding:4px 2px; cursor:pointer;
+  font-family:inherit; font-size:10.5px; letter-spacing:.5px; white-space:nowrap;
+  color:#c6d8e8; background:rgba(0,229,255,.07);
+  border:1px solid rgba(0,229,255,.28); border-radius:4px;
+  transition:color .15s, background .15s, border-color .15s;
+}
+.wk-btn:hover{ color:#fff; background:rgba(0,229,255,.18); }
+.wk-btn:active{ transform:translateY(1px); }
+.wk-btn:disabled{ opacity:.55; cursor:default; }
+.wk-btn.wk-sleep{ color:#ffd9a8; border-color:rgba(255,204,51,.40); background:rgba(255,204,51,.08); }
+.wk-btn.wk-sleep:hover{ color:#fff; background:rgba(255,204,51,.20); }
+
+/* ======================= ④ 状态行 ======================= */
+.wk-status{
+  margin-top:7px; padding-top:6px;
+  border-top:1px dashed rgba(255,255,255,.10);
+  min-height:14px;
+  font-size:9.5px; line-height:1.45; color:#8fa4b8;
+  word-break:break-word;
+}
+.wk-main{ display:block; }
+.wk-main.ok{ color:var(--ok); }
+.wk-main.warn{ color:var(--warn); }
+.wk-main.bad{ color:var(--danger); }
+.wk-err{
+  display:block; margin-top:3px;
+  font-size:9px; line-height:1.4;
+  color:rgba(255,45,85,.92);
+}
+.wk-err[hidden]{ display:none !important; }
+
+/* ======================= 手机（<700px）：贴在遥控圆钮上方 ======================= */
+@media (max-width:699px){
+  .wake-card{
+    right:calc(12px + env(safe-area-inset-right));
+    bottom:calc(124px + env(safe-area-inset-bottom));   /* 让开 58px 圆钮 + 左下角密码胶囊 */
+    width:min(232px, calc(100vw - 24px));
+  }
+  .wk-row{ min-height:44px; }
+  .wk-sw{ width:52px; height:28px; border-radius:14px; }
+  .wk-sw::after{ inset:-8px -4px; }
+  .wk-sw i{ width:22px; height:22px; }
+  .wk-sw.on i{ transform:translateX(24px); }
+  .wk-time{ font-size:16px; }
+  .wk-btn{ min-height:44px; font-size:11px; }
+  .wk-fold{ width:30px; height:30px; }
+  .wk-status{ font-size:10px; }
+  /* 遥控浮层打开时让位给摇杆与面板，否则三者会叠在一起 */
+  body.remote-open .wake-card{ display:none; }
+}
+
+/* ======================= 矮横屏（掌机模式）：更紧凑，别压住驾驶条 ======================= */
+@media (orientation:landscape) and (max-height:560px){
+  .wake-card{ width:196px; padding:6px 8px 7px; }
+  .wk-head{ margin-bottom:4px; }
+  .wk-title{ font-size:9.5px; letter-spacing:1px; }
+  .wk-row{ min-height:26px; }
+  .wk-time{ font-size:12px; }
+  .wk-btn{ min-height:32px; font-size:9.5px; }
+  .wk-acts{ margin-top:5px; }
+  .wk-status{ margin-top:5px; padding-top:4px; font-size:9px; }
+  .wk-fold{ width:20px; height:20px; }
+}
+</style>
 
 </body>
 </html>

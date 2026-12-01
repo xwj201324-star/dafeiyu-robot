@@ -69,3 +69,8 @@ dist/
 # 登录会话（落盘的是 sha256(token)，属于运行时状态；删了只是要重新输一次密码）
 .sessions.json
 .sessions.json.tmp
+
+# 验收截图（本地保留，不进版本库）
+截图-*/
+# 前端改动前的临时备份副本
+web/*.backup.*

@@ -140,6 +140,7 @@ def check_frontend_patches():
         "扩展2（四灯/录制/电量/CSV/声波）": "[扩展 2]",
         "聊天指令提示": "输入指令试试",
         "PWA 清单": 'rel="manifest"',
+        "手机布局补丁5": 'id="tune-css"',
     }
     missing = [name for name, pat in markers.items() if pat not in html]
     if missing:

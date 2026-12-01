@@ -10,6 +10,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 
@@ -18,6 +19,37 @@
 #include "robot_motor.h"
 
 static const char* TAG = "SerialBridge";
+
+// ---------------------------------------------------------------- 复位原因
+// 这台板子今天连续出现过几次"自己重启"，每次都只能靠 uptime 归零猜到，
+// 而"归零"这件事有五六种原因（掉电、看门狗、panic、软件复位…），猜错就会
+// 去修错的地方（2026-12-01 就误判过一次：其实是 task_wdt，被我当成掉电）。
+// ESP32 芯片自己记着上次复位的原因，开机读一次带进遥测就行 —— 免费、无副作用。
+static const char* s_reset_reason = "UNKNOWN";
+
+static const char* ResetReasonName(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:  return "POWERON";    // 刚刚上电/按了电源开关
+        case ESP_RST_EXT:      return "EXT";        // 外部引脚复位（按 RST 键就是这个）
+        case ESP_RST_SW:       return "SW";         // 软件主动重启（esp_restart）
+        case ESP_RST_PANIC:    return "PANIC";      // 程序崩溃（异常/断言）
+        case ESP_RST_INT_WDT:  return "INT_WDT";    // 中断看门狗
+        case ESP_RST_TASK_WDT: return "TASK_WDT";   // 任务看门狗（任务卡死）
+        case ESP_RST_WDT:      return "WDT";        // 其他看门狗
+        case ESP_RST_DEEPSLEEP:return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT: return "BROWNOUT";   // 真的欠压
+        case ESP_RST_SDIO:     return "SDIO";
+        // 注意：ESP_RST_USB 是**枚举常量**不是宏，所以不能用 #ifdef 判断
+        // （我今天就在这儿栽了一次：写了 #ifdef ESP_RST_USB，永远不成立，
+        //  结果烧完只能看到 "RST11"，还得自己去查枚举表才知道是 USB 复位）
+        case ESP_RST_USB:      return "USB";        // USB 外设触发的复位（烧录后常见）
+        default: break;
+    }
+    // 没见过的原因别只说 UNKNOWN —— 带上数字，下次查 IDF 文档就知道是什么
+    static char buf[16];
+    snprintf(buf, sizeof(buf), "RST%d", (int)r);
+    return buf;
+}
 
 static int s_pwm_l = 0;
 static int s_pwm_r = 0;
@@ -243,6 +275,19 @@ void DfyTelemetryJson(char* out, size_t len) {
         }
     }
 
+    // 复位原因只在开机后 20 秒内带出去（看得见就够，不用一直刷）
+    if (uptime_s < 20) {
+        int n = snprintf(out, len,
+                         "{\"status\":\"%s\",\"emotion\":\"%s\",\"uptime\":%u,\"mem\":%.1f,"
+                         "\"rssi\":%d,\"pwm_l\":%d,\"pwm_r\":%d,\"wk\":%d,\"wkr\":%d,\"vol\":%d,"
+                         "\"rst\":\"%s\"}",
+                         status, emotion, (unsigned)uptime_s, mem_pct, rssi, pwm_l, pwm_r,
+                         DfyWakeEnabled() ? 1 : 0, DfyWakeRemainSec(), vol, s_reset_reason);
+        if (n > 0) {
+            return;
+        }
+    }
+
     snprintf(out, len,
              "{\"status\":\"%s\",\"emotion\":\"%s\",\"uptime\":%u,\"mem\":%.1f,"
              "\"rssi\":%d,\"pwm_l\":%d,\"pwm_r\":%d,\"wk\":%d,\"wkr\":%d,\"vol\":%d}",
@@ -420,5 +465,9 @@ static void BridgeTask(void* arg) {
 }
 
 void SerialBridge::Start() {
+    // 开机第一件事：把这次是"为什么启动的"记下来，塞进遥测带给电脑
+    s_reset_reason = ResetReasonName(esp_reset_reason());
+    ESP_LOGI(TAG, "boot: reset_reason=%s free_heap=%u",
+             s_reset_reason, (unsigned)esp_get_free_heap_size());
     xTaskCreate(BridgeTask, "serial_bridge", 4096, nullptr, 3, nullptr);
 }

@@ -219,6 +219,9 @@ def note_boot(prev_up: float, new_up: float, frame: dict) -> dict:
         "pwm": frame.get("motor_pwm"),
         "rssi": frame.get("wifi_rssi"),
         "speed_setting": CONTROL_SPEED,
+        # 复位原因（POWERON/BROWNOUT/TASK_WDT/PANIC...）：以后判断"为什么重启"就看这个，
+        # 别再拿 uptime 归零就一口咬定掉电（2026-12-01 误判过一次）
+        "reset_reason": frame.get("rst") or "UNKNOWN",
         "last_cmd": dict(_last_cmd),
         "clients": len(HUB.clients),
     }
@@ -593,7 +596,7 @@ def parse_line(line: str) -> dict:
                             out[key] = float(v)
                         except Exception:
                             pass
-                    elif key in ("status", "emotion"):
+                    elif key in ("status", "emotion", "rst"):
                         out[key] = str(v)
                 return _finish(out)
         except Exception:
@@ -823,6 +826,9 @@ class PowerModel:
 
 POWER = PowerModel()
 _LAST_UPTIME = {}          # 用来自查"设备有没有偷偷重启"
+# 最近一次抓到的复位原因（固件只在开机 20 秒内带这个字段，抓到就存下来，
+# 之后随时能查"上次它到底是为什么重启的"，不用掐着开机那 20 秒去看）
+_BOOT = {"rst": "", "ts": 0.0}
 _LAST_STATUS = {}          # 上一次真实状态：用于记录"什么时候唤醒的"
 
 
@@ -853,6 +859,11 @@ def build_frame(logs):
             "mode": "serial" if use_serial else "wifi",
             "sim_fields": [k for k in ("voltage", "distance", "latency") if k not in src],
         }
+        # 复位原因（固件 V1.1 起，只在开机 20 秒内带）：用来区分"掉电"和"崩溃"
+        if "rst" in src:
+            frame["rst"] = src["rst"]
+            _BOOT["rst"] = src["rst"]
+            _BOOT["ts"] = now
     else:
         if SERIAL.connected and not getattr(build_frame, "_warned", False):
             build_frame._warned = True
@@ -895,6 +906,8 @@ def build_frame(logs):
         if "volume" in src_wake:
             frame["volume"] = int(src_wake["volume"])
     frame.setdefault("volume", None)
+    frame["last_rst"] = _BOOT["rst"] or None      # 上次复位原因，抓过一次就一直留着
+    frame["last_rst_ts"] = round(_BOOT["ts"], 3) if _BOOT["ts"] else None
     frame["wake"] = wake_public()
 
     # ---- 电压：用物理模型算，不再随机游走（绝对值是模型，形状是真的）----
@@ -914,8 +927,13 @@ def build_frame(logs):
     if isinstance(up, (int, float)):
         prev = _LAST_UPTIME.get("v")
         if prev is not None and up < prev - 5:
-            log.warning("⚠ 设备重启了！uptime %d → %d —— 掉电复位，多半是电机电流把 5V 拉塌（速度调低或换大电流电源）",
-                        int(prev), int(up))
+            why = frame.get("rst") or "未知"
+            if why in ("TASK_WDT", "INT_WDT", "WDT", "PANIC"):
+                log.warning("⚠ 设备重启了！uptime %d → %d —— 复位原因=%s："
+                            "**是固件崩溃/看门狗，不是掉电**（别去查供电，去查串口 panic）",
+                            int(prev), int(up), why)
+            else:
+                log.warning("⚠ 设备重启了！uptime %d → %d —— 复位原因=%s", int(prev), int(up), why)
             note_boot(prev, up, frame)
         _LAST_UPTIME["v"] = up
     # 真机上电机在转，但设备的语音状态还是 Idle，面板会显示 Standby 对不上：
@@ -1449,14 +1467,13 @@ async def wake_apply(enabled: bool, by: str = "", quiet: bool = False,
 
 async def wake_now(by: str = "") -> dict:
     """手动叫醒一次：不用先开总开关，也不改变授权状态"""
-    prev = LAST_FRAME.get("status")
     sent = await _board_send({"type": "wake", "now": 1})
     woke = False
     if sent:
+        t_after = time.time()                    # 只认命令发出之后新生成的帧
         for _ in range(10):                      # 最多等 2.5 秒看它有没有真进入聆听
             await asyncio.sleep(0.25)
-            st = LAST_FRAME.get("status")
-            if st == "Listening" and st != prev:
+            if LAST_FRAME.get("ts", 0) > t_after and LAST_FRAME.get("status") == "Listening":
                 woke = True
                 break
     if not sent and not WAKE["error"]:
@@ -1482,6 +1499,11 @@ async def device_standby(by: str = "") -> dict:
     为什么要重试：它正在播报时，设备发出去的 abort 要等这一句播完才真正生效，
     第一发看起来"没反应"。实测（2026-12-01，真板子）第一发生在回话中间时
     status 还是 Speaking，1 秒后补一发立刻回 Standby —— 所以这里最多补两次。
+
+    ★ 2026-12-01 22:49 修：只认**命令发出之后新到的帧**。
+    原来直接读 LAST_FRAME 的 status，如果那一帧是命令之前生成的（遥测 0.5 秒一帧，
+    完全可能），就会读到"旧的 Standby"立刻判成功 —— 用户那边按钮点了却什么都没发生，
+    这边日志写"已回待机"。这就是最忌讳的"假装成功"。
     """
     tries = 0
     sent_any = False
@@ -1492,9 +1514,15 @@ async def device_standby(by: str = "") -> dict:
         sent_any = sent_any or sent
         if not sent:
             break
+        # ★ 只认**命令发完之后**生成的帧。第一次修的时候用"发送前"的时间戳，
+        #   结果发送过程本身要花时间，中间插进来一帧旧的 Standby 就被判成功了
+        #   —— 实测（22:59）返回 asleep=True 但一秒后设备变成 Speaking。
+        #   这是同一个坑的第二层：比"旧帧"更隐蔽，因为时间戳是"新"的。
+        t_after = time.time()
         for _ in range(6):                       # 每次最多等 1.5 秒
             await asyncio.sleep(0.25)
-            if LAST_FRAME.get("status") in STANDBY_STATES:
+            if (LAST_FRAME.get("ts", 0) > t_after
+                    and LAST_FRAME.get("status") in STANDBY_STATES):
                 asleep = True
                 break
         if asleep:

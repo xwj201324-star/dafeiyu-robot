@@ -61,12 +61,29 @@ SPEED_MAX_SAFE = 80           # 超过这个值就提示用户可能掉电
 RAMP_STEPS = (1.0,)
 RAMP_GAP = 0.12
 CONTROL_SECONDS = 5           # 单次指令持续秒数（固件侧 1-5 秒截断）：3 秒太短，按住一下就停
-
 # 设备 WiFi 地址：插 USB 时从固件日志 "DFY_IP x.x.x.x" 里自动学，存到 device.json
 DEVICE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "device.json")
 DEVICE_HOST = ""
 START_TS = time.time()
 PORT_HINT = os.environ.get("DFY_PORT", "COM7")
+HTTP_PORT = int(os.environ.get("DFY_HTTP_PORT", "8000"))   # 实际监听端口（main 里会被 --http-port 覆盖）
+
+
+def lan_ip() -> str:
+    """本机在局域网里的地址 —— 手机要访问的就是这个。
+
+    做法：让系统替我选一次出口网卡（UDP connect 不会真的发包，也不需要外网路由活着），
+    拿到的是"这台机器在局域网上最可能被访问到的 IP"。
+    完全没有网络时返回空串，调用方自行降级。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        s.close()
 
 STOP_EVENT = threading.Event()
 
@@ -1023,6 +1040,7 @@ async def health():
     serial_ok = SERIAL.connected and (time.time() - last_ts) < SERIAL_FRESH
     wifi_ok = wifi_ts > 0 and (time.time() - wifi_ts) < SERIAL_FRESH
     batt = LAST_FRAME.get("battery") or {}
+    ip = lan_ip()          # 只查一次：手机要访问的就是这个地址
     return JSONResponse({
         "ok": True,
         "version": "1.0.0",
@@ -1031,6 +1049,8 @@ async def health():
         "serial_connected": SERIAL.connected,
         "serial_port": SERIAL.port,
         "device_host": DEVICE_HOST,
+        "lan_ip": ip,
+        "lan_url": f"http://{ip}:{HTTP_PORT}/" if ip else "",
         "clients": len(HUB.clients),
         "logs_cached": len(LOG_BUFFER.buffer),
         "drive": DRIVE.current(),
@@ -1426,4 +1446,5 @@ if __name__ == "__main__":
     PORT_HINT = args.port
 
     import uvicorn
+    HTTP_PORT = args.http_port
     uvicorn.run(app, host=args.host, port=args.http_port, log_level="info")

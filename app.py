@@ -1036,7 +1036,10 @@ app.add_middleware(
 #   其它 IP + 访客密码                    → guest（限速 40%，可被踢下线）
 AUTH_PASSWORD = ""             # 主人密码（空 = 整件事不启用，行为和以前一模一样）
 AUTH_GUEST_PASSWORD = ""       # 访客密码（空 = 不开放访客登录）
-GUEST_MAX_SPEED = 40           # 访客占空比上限（后端强制；前端只是提示，绕过界面也没用）
+# 访客占空比上限：默认等于硬件安全线 80（和主人一样，不是额外限制）。
+# 100% 实测必掉电复位，给访客开着反而是一按就重启，体验更差。
+# 想收紧（比如给孩子玩）就在 auth.json 里写 "guest_max_speed": 40。
+GUEST_MAX_SPEED = 80
 
 _SESSIONS: dict = {}           # token -> {id, ip, role, since, last_seen, ua}
 _LOGIN_FAILS: dict = {}        # ip -> [失败时间戳]
@@ -1051,7 +1054,7 @@ AUTH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auth.json"
 
 
 def _load_auth_file() -> None:
-    global AUTH_PASSWORD, AUTH_GUEST_PASSWORD
+    global AUTH_PASSWORD, AUTH_GUEST_PASSWORD, GUEST_MAX_SPEED
     if not os.path.isfile(AUTH_FILE):
         return
     try:
@@ -1059,8 +1062,14 @@ def _load_auth_file() -> None:
             cfg = json.load(f)
         AUTH_PASSWORD = str(cfg.get("owner") or "")
         AUTH_GUEST_PASSWORD = str(cfg.get("guest") or "")
-        log.info("已从 auth.json 载入访问密码（主人%s / 访客%s）",
-                 "有" if AUTH_PASSWORD else "无", "有" if AUTH_GUEST_PASSWORD else "无")
+        if "guest_max_speed" in cfg:
+            try:
+                GUEST_MAX_SPEED = max(10, min(100, int(cfg["guest_max_speed"])))
+            except (TypeError, ValueError):
+                pass
+        log.info("已从 auth.json 载入访问密码（主人%s / 访客%s），访客上限 %d%%",
+                 "有" if AUTH_PASSWORD else "无", "有" if AUTH_GUEST_PASSWORD else "无",
+                 GUEST_MAX_SPEED)
     except (OSError, ValueError) as e:
         log.warning("auth.json 读取失败（%s），本次不启用密码", e)
 

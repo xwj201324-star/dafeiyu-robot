@@ -1136,11 +1136,16 @@ def _session_of(obj) -> dict | None:
 
 
 def _role_of(obj) -> str:
-    """owner / guest / none"""
+    """owner / guest / none
+
+    规则（只对这一台"主人电脑"例外）：
+      本机 127.0.0.1 / ::1  → 永远 owner，免登录（坐在电脑前的人就是主人）
+      其它设备（手机、别人的电脑）→ 认会话里的角色；没登录就是 none
+    """
     if not auth_enabled():
         return "owner"
     if _client_ip(obj) in _LOCAL_IPS:
-        return "owner"          # 坐在电脑前的人就是主人
+        return "owner"
     s = _session_of(obj)
     return s["role"] if s else "none"
 

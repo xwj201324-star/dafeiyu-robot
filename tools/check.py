@@ -139,6 +139,7 @@ def check_frontend_patches():
         "遥控面板": 'id="ctlDock"',
         "扩展2（四灯/录制/电量/CSV/声波）": "[扩展 2]",
         "聊天指令提示": "输入指令试试",
+        "PWA 清单": 'rel="manifest"',
     }
     missing = [name for name, pat in markers.items() if pat not in html]
     if missing:

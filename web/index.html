@@ -2,8 +2,21 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>大肥鱼 · 控制台 Console 1.0</title>
+
+<!-- ===== PWA：手机「添加到主屏幕」后全屏打开，像 App =====
+     注意：局域网 http://192.168.x.x 不是「安全上下文」，Service Worker 注册不了，
+     所以这里只做「像 App」这一层（图标/全屏/主题色/启动画面），不做离线缓存。
+     离线壳也没意义：后端在电脑上，断网时界面再能打开也控制不了车。 -->
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="theme-color" content="#05060a" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="大肥鱼" />
+<link rel="apple-touch-icon" href="/icons/icon-192.png" />
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
 
 <!--
   ==================================================================================

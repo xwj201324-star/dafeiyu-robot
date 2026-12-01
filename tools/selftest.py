@@ -199,6 +199,43 @@ def t_speed():
         add("PASS", "7 速度上限", f"当前 {cur}%，上限 {mx}%（硬件实测：100% 必掉电）")
 
 
+# ---------------------------------------------------------------- 10. PWA
+def t_pwa():
+    """手机「添加到主屏幕」能不能拿到该拿的东西"""
+    st, js, raw = http("GET", "/manifest.webmanifest")
+    if st != 200 or not isinstance(js, dict):
+        add("FAIL", "10 PWA 清单", f"/manifest.webmanifest 打不开（{st}）")
+        return
+    miss = [k for k in ("name", "short_name", "start_url", "display", "icons") if not js.get(k)]
+    if miss:
+        add("FAIL", "10 PWA 清单", "manifest 缺字段：" + ", ".join(miss))
+        return
+    icons = [i.get("src") for i in js.get("icons", []) if isinstance(i, dict)]
+    bad = []
+    for src in icons:
+        s2, _, _ = http("GET", src)
+        if s2 != 200:
+            bad.append(f"{src}({s2})")
+    if bad:
+        add("FAIL", "10 PWA 图标", "图标取不到：" + ", ".join(bad))
+    elif js.get("display") != "standalone":
+        add("WARN", "10 PWA 清单", f"display={js.get('display')}（想要全屏应该是 standalone）")
+    else:
+        add("PASS", "10 PWA 图标", f"清单 {len(icons)} 个图标全部可访问，display=standalone")
+
+    st, _, page = http("GET", "/")
+    tags = {
+        'rel="manifest"': "清单链接",
+        "apple-touch-icon": "iOS 图标",
+        "viewport-fit=cover": "刘海屏适配",
+    }
+    lost = [v for k, v in tags.items() if k not in (page or "")]
+    if lost:
+        add("WARN", "10b PWA 页面标记", "首页缺：" + ", ".join(lost))
+    else:
+        add("PASS", "10b PWA 页面标记", f"{len(tags)} 个标记都在线上这份里")
+
+
 # ---------------------------------------------------------------- 8. WiFi 直连
 def t_device(health: dict | None):
     host = (health or {}).get("device_host") or ""
@@ -257,6 +294,7 @@ def main() -> int:
     t_ws(h)
     t_speed()
     t_device(h)
+    t_pwa()
     if "--move" in argv:
         t_move()
     else:

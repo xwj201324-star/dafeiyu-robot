@@ -1248,8 +1248,11 @@ async def ws_endpoint(ws: WebSocket):
 
 
 if os.path.isdir(WEB_DIR):
+    # PWA：Windows 上 Python 的 mimetypes 未必认识 .webmanifest，
+    # 不注册就会按 application/octet-stream 发出去，浏览器直接拒绝解析清单。
+    import mimetypes
+    mimetypes.add_type("application/manifest+json", ".webmanifest")
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
-
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="大肥鱼 · 控制台 Console 1.0 后端")

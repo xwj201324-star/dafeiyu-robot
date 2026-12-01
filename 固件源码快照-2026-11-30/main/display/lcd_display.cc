@@ -1778,10 +1778,13 @@ void LcdDisplay::BuildLedMirror() {
     //   左端 x=10  红常亮   = 电源（板子在跑，固件推断，非物理红灯照抄）
     //   右端 x=-28 绿/灰    = 网络（WiFi 连上=绿，没连=灰）
     //   右端 x=-10 跟随板载 = 固件控制的 WS2812(GPIO48) 真实颜色与闪烁
-    // 注意：板上的红色/蓝色常亮灯是硬连线，固件读不到；这里只镜像能读到的信息，
-    //       颜色语义与物理灯区分开，避免"屏幕说常亮、板上在闪"的对不上。
+    // 注意：板上的红色/蓝色常亮灯是硬连线，固件读不到；这里只镜像能读到的信息。
+    // 屏幕是「复刻」，不是「解读」：颜色与闪法必须和 single_led.cc 完全一致，
+    //       不许为了好看的语义去改（改过一次，结果屏幕上蓝闪、板子上绿闪）。
     const int top_y = 10;
     const int dot_size = 9;
+    // 一拍 100ms：快闪 1 拍亮/灭 ≈ 100ms，慢闪 5 拍 ≈ 500ms，正好对齐物理灯的节奏
+    static constexpr int kLedTickMs = 100;
 
     led_pwr_ = lv_obj_create(lv_screen_active());
     led_net_ = lv_obj_create(lv_screen_active());
@@ -1817,7 +1820,7 @@ void LcdDisplay::BuildLedMirror() {
         }
     }
     led_tick_ = 0;
-    led_timer_ = lv_timer_create(LedMirrorTimerCb, 120, this);
+    led_timer_ = lv_timer_create(LedMirrorTimerCb, kLedTickMs, this);
 }
 
 void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
@@ -1839,29 +1842,35 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
         lv_obj_remove_flag(self->led_net_, LV_OBJ_FLAG_HIDDEN);
     }
 
-    // ---- 下面：状态灯（跟随板载 WS2812）----
+    // ---- 下面：状态灯 = 板载 WS2812(GPIO48) 的复刻 ----
+    // 真值表的唯一来源：main/led/single_led.cc 的 SingleLed::OnStateChanged()。
+    //   空闲           熄灭
+    //   连接中          蓝 常亮
+    //   在听 / 音频自测  红 常亮（检测到说话声更亮）
+    //   在说 / 播报      绿 常亮
+    //   激活中          绿 慢闪 500ms
+    //   升级中          绿 快闪 100ms
+    //   启动中          蓝 快闪 100ms
+    //   WiFi 配置中     蓝 慢闪 500ms
+    // 1 拍 = kLedTickMs(100ms)，所以 blink_period=1 → 快闪，=5 → 慢闪。
     auto& app = Application::GetInstance();
     uint32_t color = 0;
-    int blink_period = 0;  // 0 = 常亮；n = 每 n 拍翻转一次
+    int blink_period = 0;  // 0 = 常亮；n = 亮 n 拍 / 灭 n 拍
     bool state_visible = true;
     switch (app.GetDeviceState()) {
-        // 颜色约定（2026-11-30 调整）：
-        //   蓝 = 已连上（空闲/连接中/激活中）  红 = 在听  绿 = 在说
-        // 以前空闲是"熄灭"、激活是"绿闪"，会和聊天的绿撞色，现在统一用蓝。
         case kDeviceStateStarting:
-            color = kLedBlue;
+            color = kLedBlue;               // 蓝 快闪
             blink_period = 1;
             break;
         case kDeviceStateWifiConfiguring:
-            color = kLedBlue;
-            blink_period = 4;
+            color = kLedBlue;               // 蓝 慢闪
+            blink_period = 5;
             break;
         case kDeviceStateIdle:
-            color = kLedBlue;               // 空闲 = 蓝常亮（表示"连着、待命"）
+            state_visible = false;          // 板载灯在空闲时是灭的，屏幕也跟着灭
             break;
         case kDeviceStateConnecting:
-            color = kLedBlue;
-            blink_period = 1;               // 连接中 = 蓝快闪
+            color = kLedBlue;               // 蓝 常亮
             break;
         case kDeviceStateListening:
         case kDeviceStateAudioTesting:
@@ -1869,15 +1878,15 @@ void LcdDisplay::LedMirrorTimerCb(lv_timer_t* t) {
             break;
         case kDeviceStateSpeaking:
         case kDeviceStateNotifying:
-            color = kLedGreen;
+            color = kLedGreen;              // 绿 常亮
             break;
         case kDeviceStateUpgrading:
-            color = kLedGreen;
+            color = kLedGreen;              // 绿 快闪
             blink_period = 1;
             break;
         case kDeviceStateActivating:
-            color = kLedBlue;               // 激活中 = 蓝慢闪（不要再和"在说"的绿撞）
-            blink_period = 4;
+            color = kLedGreen;              // 绿 慢闪（与"在说"同色，靠闪法区分）
+            blink_period = 5;
             break;
         default:
             state_visible = false;

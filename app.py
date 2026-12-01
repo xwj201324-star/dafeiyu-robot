@@ -1059,14 +1059,19 @@ def _gen_password(n: int = 10) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(n))
 
 
+def _gen_digits(n: int = 6) -> str:
+    """纯数字，用来**念给朋友**：6 位，首位不为 0（避免"零七八…"这种口误）"""
+    return secrets.choice("123456789") + "".join(secrets.choice("0123456789") for _ in range(n - 1))
+
+
 def _init_auth_file() -> int:
-    """生成 auth.json：主密码 + 访客密码都是随机的，打印出来给用户存一份"""
-    cfg = {"owner": _gen_password(), "guest": _gen_password()}
+    """生成 auth.json：主密码随机字母数字，访客密码 6 位数字（方便口头给）"""
+    cfg = {"owner": _gen_password(10), "guest": _gen_digits(6)}
     with open(AUTH_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     print("已生成 auth.json（放在项目根，不进版本库）：")
     print("  主密码（你自己用，全权限）:", cfg["owner"])
-    print("  访客密码（发给朋友，可被踢）:", cfg["guest"])
+    print("  访客密码（念给朋友，6 位数字）:", cfg["guest"])
     print("重启后端生效。两个密码也会显示在你电脑的网页上。")
     return 0
 

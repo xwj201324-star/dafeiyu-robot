@@ -434,6 +434,23 @@ HTTP_LOCK = threading.Lock()
 _conn = None
 
 
+def _split_host(h: str):
+    """把 device.json 里的地址拆成 (host, port)。支持 "192.168.1.200" 和 "127.0.0.1:8111"
+
+    写这个是因为设备 HTTP 现在固定走 80 端口，导致**没有板子的时候没法用替身
+    跑通全流程**（80 端口在 Windows 上要管理员权限才能绑）。顺手支持端口，
+    以后固件换成别的端口也不用改代码。
+    """
+    h = (h or "").strip()
+    if ":" in h:
+        host, _, p = h.partition(":")
+        try:
+            return host, int(p)
+        except ValueError:
+            return h, 80
+    return h, 80
+
+
 def device_get(path: str, timeout: float = 2.0) -> str:
     global _conn
     with HTTP_LOCK:
@@ -441,7 +458,8 @@ def device_get(path: str, timeout: float = 2.0) -> str:
         for _ in range(2):
             try:
                 if _conn is None:
-                    _conn = http.client.HTTPConnection(DEVICE_HOST, 80, timeout=timeout)
+                    _host, _port = _split_host(DEVICE_HOST)
+                    _conn = http.client.HTTPConnection(_host, _port, timeout=timeout)
                 _conn.request("GET", path)
                 resp = _conn.getresponse()
                 body = resp.read().decode("utf-8", "ignore")
@@ -543,9 +561,11 @@ ALIAS = {
     "lat": "latency", "ping": "latency",
     "pwm_l": "pwm_l", "pwm_r": "pwm_r",
     "pwm": "pwm", "up": "uptime", "st": "status", "emo": "emotion",
+    # 唤醒授权（固件 V1.1 起回报）：wk=语音唤醒是否生效, wkr=板子自到期还剩几秒
+    "wk": "wake_enabled", "wkr": "wake_remain",
 }
 NUM_KEYS = {"voltage", "distance", "wifi_rssi", "memory_usage", "latency", "uptime",
-            "pwm_l", "pwm_r", "pwm"}
+            "pwm_l", "pwm_r", "pwm", "wake_enabled", "wake_remain"}
 
 
 def _finish(out: dict) -> dict:
@@ -859,6 +879,18 @@ def build_frame(logs):
     frame["battery"] = BATTERY.tick(pwm_avg, frame.get("mode", "sim"))
     frame["odom_cm"] = odometry(pwm_avg, frame["drive"], now)
 
+    # ---- 语音唤醒授权：**以板子回报为准**，不以网页为准 ----
+    # 网页显示"开着"但板子其实没收到，是这套功能最危险的漂移，所以这里只在
+    # 板子真的把 wake_enabled 报上来时才算数；没报过就一直是"未确认"。
+    if use_serial or use_wifi:
+        src_wake = serial_data if use_serial else wifi_data
+        if "wake_enabled" in src_wake:
+            WAKE["board"] = src_wake["wake_enabled"] >= 0.5
+            WAKE["board_ts"] = now
+            if "wake_remain" in src_wake:
+                WAKE["board_remain"] = int(src_wake["wake_remain"])
+    frame["wake"] = wake_public()
+
     # ---- 电压：用物理模型算，不再随机游走（绝对值是模型，形状是真的）----
     batt_pct = (frame["battery"] or {}).get("percent", 100.0)
     frame["voltage"] = POWER.voltage(pwm_avg, batt_pct)
@@ -1013,15 +1045,18 @@ def pick_emotion(text: str) -> str:
 async def lifespan(app: FastAPI):
     log.info("大肥鱼监控后端启动中… 端口 8000")
     load_device_host()
+    _load_sessions()
     threading.Thread(target=serial_worker, args=(PORT_HINT,), daemon=True).start()
     threading.Thread(target=wifi_worker, daemon=True).start()
     task = asyncio.create_task(sampler())
+    wake_task = asyncio.create_task(wake_tick())
     log.info("端口 8000 正在监听 → http://127.0.0.1:8000/")
-    log.info("接口：/api/health  /api/snapshot  /api/control  /api/chat  ws /ws")
+    log.info("接口：/api/health  /api/snapshot  /api/control  /api/chat  /api/wake  ws /ws")
     yield
     log.info("后端关闭中…")
     STOP_EVENT.set()
     task.cancel()
+    wake_task.cancel()
 
 
 app = FastAPI(title="大肥鱼 · 控制台 Console 1.0", version="1.0.0", lifespan=lifespan)
@@ -1053,7 +1088,7 @@ AUTH_GUEST_PASSWORD = ""       # 访客密码（空 = 不开放访客登录）
 # 想收紧（比如给孩子玩）就在 auth.json 里写 "guest_max_speed": 40。
 GUEST_MAX_SPEED = 80
 
-_SESSIONS: dict = {}           # token -> {id, ip, role, since, last_seen, ua}
+_SESSIONS: dict = {}           # sha256(token) -> {id, ip, role, since, since_ts, last_seen, ua}
 _LOGIN_FAILS: dict = {}        # ip -> [失败时间戳]
 _PUBLIC_PATHS = {"/api/auth", "/api/login"}    # 登录界面必需，免鉴权
 _OWNER_ONLY = {"/api/kick", "/api/sessions",
@@ -1061,7 +1096,9 @@ _OWNER_ONLY = {"/api/kick", "/api/sessions",
                "/api/export.csv", "/api/exports",
                "/api/record", "/api/record/start", "/api/record/stop",
                "/api/replay", "/api/replay/stop",
-               "/api/brownouts"}
+               "/api/brownouts",
+               # 语音唤醒授权 =「这段时间允许别人叫醒它」，只有主人能给
+               "/api/wake", "/api/wake/now"}
 _LOCAL_IPS = {"127.0.0.1", "::1"}
 
 # 密码的持久化位置：auth.json（放在项目根，**已在 .gitignore 里**，绝不进版本库）
@@ -1083,7 +1120,7 @@ def _gen_digits(n: int = 6) -> str:
 
 def _init_auth_file() -> int:
     """生成 auth.json：主密码随机字母数字，访客密码 6 位数字（方便口头给）"""
-    cfg = {"owner": _gen_password(10), "guest": _gen_digits(6)}
+    cfg = {"owner": _gen_password(10), "guest": _gen_digits(6), "wake_grant_seconds": 1200}
     with open(AUTH_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     print("已生成 auth.json（放在项目根，不进版本库）：")
@@ -1094,7 +1131,7 @@ def _init_auth_file() -> int:
 
 
 def _load_auth_file() -> None:
-    global AUTH_PASSWORD, AUTH_GUEST_PASSWORD, GUEST_MAX_SPEED
+    global AUTH_PASSWORD, AUTH_GUEST_PASSWORD, GUEST_MAX_SPEED, WAKE_GRANT
     if not os.path.isfile(AUTH_FILE):
         return
     try:
@@ -1107,9 +1144,14 @@ def _load_auth_file() -> None:
                 GUEST_MAX_SPEED = max(10, min(100, int(cfg["guest_max_speed"])))
             except (TypeError, ValueError):
                 pass
-        log.info("已从 auth.json 载入访问密码（主人%s / 访客%s），访客上限 %d%%",
+        if "wake_grant_seconds" in cfg:          # 唤醒授权时长，默认 20 分钟
+            try:
+                WAKE_GRANT = max(10, min(7200, int(cfg["wake_grant_seconds"])))
+            except (TypeError, ValueError):
+                pass
+        log.info("已从 auth.json 载入访问密码（主人%s / 访客%s），访客上限 %d%%，唤醒授权 %d 秒",
                  "有" if AUTH_PASSWORD else "无", "有" if AUTH_GUEST_PASSWORD else "无",
-                 GUEST_MAX_SPEED)
+                 GUEST_MAX_SPEED, WAKE_GRANT)
     except (OSError, ValueError) as e:
         log.warning("auth.json 读取失败（%s），本次不启用密码", e)
 
@@ -1146,7 +1188,10 @@ def _token_of(obj) -> str:
 
 def _session_of(obj) -> dict | None:
     tok = _token_of(obj)
-    s = _SESSIONS.get(tok) if tok else None
+    if not tok:
+        return None
+    # 键一律用 sha256(token)：进程内存里和落盘文件里都不出现明文 token
+    s = _SESSIONS.get(tok) or _SESSIONS.get(_hash(tok))
     if s:
         s["last_seen"] = time.strftime("%H:%M:%S")
     return s
@@ -1172,8 +1217,66 @@ def _new_session(ip: str, role: str, ua: str = "") -> dict:
     s = {"id": token[:8], "token": token, "ip": ip, "role": role,
          "since": time.strftime("%H:%M:%S"), "since_ts": time.time(),
          "last_seen": time.strftime("%H:%M:%S"), "ua": ua[:60]}
-    _SESSIONS[token] = s
+    _SESSIONS[_hash(token)] = s
+    _save_sessions()
     return s
+
+
+# 会话落盘：**后端重启不再把手机踢下线**。
+# 为什么必须做：唤醒开关这套设计完全押在"手机 PWA 就是遥控器"上，
+# 而后端被看护脚本重启、或者掉电重启是常态；每次重启都要重输密码，
+# 这套设计就废了。文件里只存 sha256(token)，明文 token 只在手机上。
+SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".sessions.json")
+SESSION_TTL = 30 * 24 * 3600          # 和 cookie 的 30 天对齐
+
+
+def _save_sessions() -> None:
+    try:
+        now = time.time()
+        rows = []
+        for k, s in list(_SESSIONS.items()):
+            if now - float(s.get("since_ts") or 0) > SESSION_TTL:
+                _SESSIONS.pop(k, None)
+                continue
+            rows.append({"k": k, "id": s.get("id"), "ip": s.get("ip"),
+                         "role": s.get("role"), "since": s.get("since"),
+                         "since_ts": s.get("since_ts"), "last_seen": s.get("last_seen"),
+                         "ua": s.get("ua")})
+        tmp = SESSION_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rows, f, ensure_ascii=False)
+        os.replace(tmp, SESSION_FILE)     # 原子替换，断电也不会留半个文件
+    except OSError as e:
+        log.warning("会话落盘失败（%s）", e)
+
+
+def _load_sessions() -> None:
+    global _SESSIONS
+    if not os.path.isfile(SESSION_FILE):
+        return
+    try:
+        with open(SESSION_FILE, "r", encoding="utf-8") as f:
+            rows = json.load(f)
+    except (OSError, ValueError) as e:
+        log.warning("会话文件读取失败（%s），本次全部视为未登录", e)
+        return
+    now = time.time()
+    kept = 0
+    for r in rows if isinstance(rows, list) else []:
+        try:
+            if now - float(r.get("since_ts") or 0) > SESSION_TTL:
+                continue
+            k = str(r.get("k") or "")
+            if len(k) != 64:
+                continue
+            _SESSIONS[k] = {"id": r.get("id"), "ip": r.get("ip"), "role": r.get("role"),
+                            "since": r.get("since"), "since_ts": r.get("since_ts"),
+                            "last_seen": r.get("last_seen"), "ua": r.get("ua")}
+            kept += 1
+        except (TypeError, ValueError):
+            continue
+    if kept:
+        log.info("已恢复 %d 个登录会话（后端重启后手机不用重新输密码）", kept)
 
 
 class LoginIn(BaseModel):
@@ -1195,6 +1298,212 @@ async def auth_guard(request: Request, call_next):
     if request.state.role == "guest" and path in _OWNER_ONLY:
         return JSONResponse({"ok": False, "error": "访客无权访问"}, status_code=403)
     return await call_next(request)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 语音唤醒授权（固件 V1.1）——「谁都叫不醒它」是默认，叫醒要主人先授权
+# ═══════════════════════════════════════════════════════════════════════════
+# 为什么做这个：唤醒词在板子上本地识别，**不区分谁在喊**（没有声纹）。
+# 邻居/电视/家里人说话撞到拼音就会被叫醒，然后它开始接别人的话——而主人
+# 完全不知情。所以把"允不允许被叫醒"做成一道闸：没授权时唤醒词直接失效。
+#
+# 三个铁律（缺一个这套就不可信）：
+#   1. 以板子回报为准 —— 网页显示的状态必须来自板子，不能是网页自己记的
+#   2. 到期双保险     —— 后端到点下发"关"，板子自己也倒计时到点关
+#   3. 失败要出声     —— 板子没回执就报"未响应"，绝不假装成功
+WAKE_GRANT = 20 * 60           # 一次授权 20 分钟（主人打开控制台那一刻开始算）
+
+WAKE = {
+    "enabled": False,          # 后端下发的期望状态（板子真实状态看 board / confirmed）
+    "until": 0.0,              # 到期时间戳（0 = 没授权）
+    "by": "",                  # 谁授的（ip）
+    "at": 0.0,
+    "board": None,             # 板子回报的真实状态（None = 从没报过 → 必须显示未确认）
+    "board_ts": 0.0,
+    "board_remain": None,      # 板子自到期还剩几秒
+    "error": "",
+}
+_wake_fix_at = 0.0             # 上次自动补下发的时间（防止每 2 秒刷一次）
+
+
+def wake_online() -> str:
+    """板子现在能不能收命令。'' = 收不到（这时两个控件必须显示「未响应」）
+
+    判据是"最近几秒真的收到过数据"，**不是"配了 IP 就算在线"**：
+    device.json 里记着 192.168.1.200，但板子可能根本没通电——那样报"在线"就是骗人。
+    """
+    now = time.time()
+    if SERIAL.connected:
+        _, ts = SERIAL.snapshot()
+        if now - ts < SERIAL_FRESH:
+            return "serial"
+    _, wts = WIFI.snapshot()
+    if wts > 0 and now - wts < SERIAL_FRESH:
+        return "wifi"
+    return ""
+
+
+def wake_public() -> dict:
+    """给网页的状态。注意 confirmed：板子 6 秒内没报过 = 未确认"""
+    now = time.time()
+    fresh = (now - WAKE["board_ts"]) < 6.0
+    return {
+        "enabled": bool(WAKE["enabled"]),
+        "remain": max(0, int(round(WAKE["until"] - now))) if WAKE["enabled"] else 0,
+        "grant": WAKE_GRANT,
+        "online": wake_online(),
+        "board": WAKE["board"] if fresh else None,
+        "board_remain": WAKE["board_remain"] if fresh else None,
+        "board_ts": round(WAKE["board_ts"], 3),
+        "confirmed": bool(fresh and WAKE["board"] is not None and WAKE["board"] == WAKE["enabled"]),
+        "error": WAKE["error"],
+    }
+
+
+def _wake_payload(enabled: bool, timeout: int | None = None) -> dict:
+    """走串口/WiFi 都发这一份。timeout 让板子自己倒计时（电脑挂了也能关）"""
+    return {"type": "wake", "enabled": 1 if enabled else 0,
+            "timeout": WAKE_GRANT if timeout is None else max(30, int(timeout))}
+
+
+async def _wake_send(payload: dict) -> bool:
+    """把命令送到板子。True = 发出去了，**不代表板子照做了**"""
+    WAKE["error"] = ""
+    if not wake_online():
+        WAKE["error"] = "板子没在线：串口没连、WiFi 也读不到它（先把板子通电/插上 USB）"
+        return False
+    if SERIAL.send_line(json.dumps(payload, ensure_ascii=False)):
+        return True
+    if DEVICE_HOST:
+        if payload.get("now"):
+            path = "/api/wake?now=1"
+        else:
+            path = "/api/wake?enabled=%d&timeout=%d" % (payload.get("enabled", 0), payload.get("timeout", 1200))
+        try:
+            resp = await asyncio.to_thread(device_get, path, 2.0)
+            # 别用 '"ok":true' 这种字符串匹配：设备返回 {"ok": true}（带空格）时就误判成失败
+            try:
+                return bool(json.loads(resp).get("ok"))
+            except ValueError:
+                return '"ok":true' in resp.replace(" ", "")
+        except Exception as e:
+            WAKE["error"] = "WiFi 下发失败：%s" % e
+            return False
+    return False
+
+
+async def wake_apply(enabled: bool, by: str = "", quiet: bool = False,
+                     refresh: bool = False) -> dict:
+    """下发授权开关并等回执。refresh=True 表示"补发"，不延长到期时间"""
+    if refresh and WAKE["enabled"] and WAKE["until"] > time.time():
+        timeout = int(WAKE["until"] - time.time())
+    else:
+        timeout = WAKE_GRANT
+    t0 = time.time()
+    sent = await _wake_send(_wake_payload(enabled, timeout))
+    confirmed = False
+    if sent:
+        for _ in range(8):                       # 最多等 2 秒回执（板子 0.5 秒一帧）
+            await asyncio.sleep(0.25)
+            if WAKE["board_ts"] > t0 and WAKE["board"] == enabled:
+                confirmed = True
+                break
+
+    if sent:
+        was_on = WAKE["enabled"] and WAKE["until"] > time.time()
+        WAKE["enabled"] = bool(enabled)
+        if enabled:
+            WAKE["until"] = WAKE["until"] if (refresh and was_on) else (time.time() + WAKE_GRANT)
+        else:
+            WAKE["until"] = 0.0
+        WAKE["by"] = by or WAKE["by"]
+        WAKE["at"] = time.time()
+        WAKE["error"] = "" if confirmed else (
+            "板子没回执：固件可能还不是 V1.1（遥测里没有 wake_enabled 字段），命令被旧固件忽略了")
+    else:
+        if not WAKE["error"]:
+            WAKE["error"] = "板子没在线：串口没连、WiFi 也没找到它"
+        if not enabled:
+            WAKE["enabled"] = False
+            WAKE["until"] = 0.0
+
+    if not quiet:
+        log.info("唤醒授权 → %s（%s，%s）%s", "开" if enabled else "关", by or "自动",
+                 "板子已确认" if confirmed else "板子未确认",
+                 ("｜" + WAKE["error"]) if WAKE["error"] else "")
+    return {"ok": bool(sent and confirmed), "sent": sent, "confirmed": confirmed,
+            "error": "" if confirmed else WAKE["error"], "wake": wake_public()}
+
+
+async def wake_now(by: str = "") -> dict:
+    """手动叫醒一次：不用先开总开关，也不改变授权状态"""
+    prev = LAST_FRAME.get("status")
+    sent = await _wake_send({"type": "wake", "now": 1})
+    woke = False
+    if sent:
+        for _ in range(10):                      # 最多等 2.5 秒看它有没有真进入聆听
+            await asyncio.sleep(0.25)
+            st = LAST_FRAME.get("status")
+            if st == "Listening" and st != prev:
+                woke = True
+                break
+    if not sent and not WAKE["error"]:
+        WAKE["error"] = "板子没在线：串口没连、WiFi 也没找到它"
+    log.info("手动叫醒一次（%s）→ %s", by or "主人",
+             "已进入聆听" if woke else ("已下发但没看到状态变化" if sent else "板子没在线"))
+    return {"ok": bool(sent), "sent": sent, "woke": woke,
+            "error": "" if sent else WAKE["error"], "wake": wake_public()}
+
+
+async def wake_tick():
+    """每 2 秒看一眼：到点收回；板子复位回来状态对不上就补下发"""
+    global _wake_fix_at
+    await asyncio.sleep(1.0)
+    while True:
+        await asyncio.sleep(2.0)
+        try:
+            now = time.time()
+            if WAKE["enabled"] and now >= WAKE["until"]:
+                log.info("唤醒授权到期（%d 分钟），自动收回 —— 从现在起谁喊都不醒", WAKE_GRANT // 60)
+                await wake_apply(False, "到期自动收回", quiet=True)
+                await HUB.broadcast(json.dumps(
+                    {"type": "wake", **wake_public()}, ensure_ascii=False))
+                continue
+            if (WAKE["enabled"] and WAKE["board"] is False
+                    and (now - WAKE["board_ts"]) < 10 and now - _wake_fix_at > 20):
+                _wake_fix_at = now
+                log.info("板子报的是「关」但授权还没到期（多半刚掉电复位），补发一次授权")
+                await wake_apply(True, "自动补发", quiet=True, refresh=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("唤醒授权看护异常：%s", e)
+
+
+class WakeIn(BaseModel):
+    enabled: bool = True
+
+
+@app.get("/api/wake")
+async def wake_status(request: Request):
+    """谁都读得到（访客看到 owner=false 就不显示控件），但只有主人能改"""
+    return {"ok": True, "owner": getattr(request.state, "role", "none") == "owner",
+            **wake_public()}
+
+
+@app.post("/api/wake")
+async def wake_set(body: WakeIn, request: Request):
+    """开：从现在起授权 20 分钟（再点一次就重新计时）。关：立刻收回"""
+    if getattr(request.state, "role", "none") != "owner":
+        return JSONResponse({"ok": False, "error": "只有主人能改唤醒授权"}, status_code=403)
+    return await wake_apply(bool(body.enabled), _client_ip(request))
+
+
+@app.post("/api/wake/now")
+async def wake_now_api(request: Request):
+    if getattr(request.state, "role", "none") != "owner":
+        return JSONResponse({"ok": False, "error": "只有主人能叫醒"}, status_code=403)
+    return await wake_now(_client_ip(request))
 
 
 class ControlIn(BaseModel):
@@ -1661,6 +1970,8 @@ async def logout(request: Request):
     tok = _token_of(request)
     if tok:
         _SESSIONS.pop(tok, None)
+        _SESSIONS.pop(_hash(tok), None)
+        _save_sessions()
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("dfy_sid")
     return resp
@@ -1673,7 +1984,7 @@ async def list_sessions(request: Request):
     for s in _SESSIONS.values():
         out.append({"id": s["id"], "ip": s["ip"], "role": s["role"],
                     "since": s["since"], "last_seen": s["last_seen"],
-                    "you": bool(me and s["token"] == me["token"])})
+                    "you": bool(me and s["id"] == me["id"])})
     return {"ok": True, "sessions": out, "guest_max_speed": GUEST_MAX_SPEED}
 
 
@@ -1688,6 +1999,7 @@ async def kick(body: KickIn, request: Request):
         return JSONResponse({"ok": False, "error": "会话不存在或已下线"}, status_code=404)
     for t in victim:
         _SESSIONS.pop(t, None)
+    _save_sessions()
     log.info("已踢下线：%s", body.id)
     return {"ok": True, "id": body.id}
 

@@ -1706,6 +1706,30 @@ async def list_brownouts(limit: int = 50):
     return {"ok": True, "total": total, "log": BOOT_LOG, "events": evs}
 
 
+# ---------------------------------------------------------------- 单实例锁
+LOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".backend.lock")
+_lock_handle = None
+
+
+def _acquire_single_instance() -> None:
+    """保证同一时间只有一个后端进程：拿不到锁就立刻退出。
+
+    为什么不用"探测端口"：两个进程同时探测时都能通过（竞态），
+    于是会出现"一个占串口、一个占端口"的诡异状态。文件锁由操作系统仲裁，没有竞态。
+    """
+    global _lock_handle
+    try:
+        import msvcrt
+    except ImportError:                    # 非 Windows：跳过（本项目只在 Windows 跑）
+        return
+    try:
+        _lock_handle = open(LOCK_FILE, "a+")
+        msvcrt.locking(_lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        print("已经有一个后端在跑（单实例锁被占用），本实例退出，不抢串口。")
+        raise SystemExit(0)
+
+
 if os.path.isdir(WEB_DIR):
     # PWA：Windows 上 Python 的 mimetypes 未必认识 .webmanifest，
     # 不注册就会按 application/octet-stream 发出去，浏览器直接拒绝解析清单。
@@ -1727,6 +1751,13 @@ if __name__ == "__main__":
     args = ap.parse_args()
     if args.init_auth:
         raise SystemExit(_init_auth_file())
+
+    # ---- 单实例保护（2026-12-01 加）----
+    # 踩过的坑：看护任务和手动重启撞在一起，各起一个后端 ——
+    # 一个占着串口、另一个占着 8000，结果就是"设备离线 + 页面数据不动"，
+    # 看起来像设备坏了。端口探测有竞态（两边同时探测都能过），所以用**文件锁**：
+    # 操作系统保证只有一个进程能拿到锁，其余立刻退出。
+    _acquire_single_instance()
     PORT_HINT = args.port
     _load_auth_file()                       # 先读文件（看护重启后靠它）
     if args.password:                       # 命令行显式给了就覆盖文件

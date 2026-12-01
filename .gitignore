@@ -62,3 +62,6 @@ robot/relay/*.log
 
 # 技能包生成物（由 tools/skill_pack.py 从 工程手册/ 生成，不进版本库）
 dist/
+
+# 后端单实例锁（运行时文件）
+.backend.lock

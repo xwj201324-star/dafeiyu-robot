@@ -1902,6 +1902,29 @@
       (d.guest_password ? '<div>访客密码：<b style="letter-spacing:1px">' + d.guest_password + '</b></div>' : '') +
       (d.owner_password ? '<div>主密码：<b style="letter-spacing:1px">' + d.owner_password + '</b></div>' : '') +
       '<div style="opacity:.6">朋友用访客密码登录</div>';
+    /* 手机上做成常驻小胶囊（左下角），不用点开遥控面板就能看到；
+       桌面端空间大，仍放在遥控面板顶部。 */
+    var narrow = !!(window.matchMedia && window.matchMedia('(max-width:699px)').matches);
+    if (narrow) {
+      box.style.cssText = 'position:fixed;z-index:90;left:8px;' +
+        'bottom:calc(72px + env(safe-area-inset-bottom));max-width:60vw;' +
+        'padding:6px 11px;border:1px solid rgba(0,229,255,.45);border-radius:999px;' +
+        'background:rgba(6,10,16,.94);font-size:12px;line-height:1.55;cursor:pointer;' +
+        'box-shadow:0 0 14px rgba(0,229,255,.25);';
+      box.innerHTML =
+        '<div>访客密码 <b style="letter-spacing:1px">' + (d.guest_password || '-') + '</b>' +
+        (d.owner_password ? '<span style="opacity:.55"> ▾</span>' : '') + '</div>' +
+        (d.owner_password
+          ? '<div class="pw-more" style="display:none;margin-top:5px;opacity:.9">主密码 ' +
+            d.owner_password + '<br><span style="opacity:.6">朋友用访客密码登录</span></div>'
+          : '');
+      box.addEventListener('click', function () {
+        var more = box.querySelector('.pw-more');
+        if (more) more.style.display = (more.style.display === 'none' ? 'block' : 'none');
+      });
+      document.body.appendChild(box);
+      return;
+    }
     var host = document.getElementById('ctlDock');
     if (host) host.insertBefore(box, host.firstChild);    /* 面板最上面，点开就看见 */
     else document.body.appendChild(box);

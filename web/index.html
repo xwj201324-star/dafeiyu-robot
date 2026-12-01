@@ -2042,23 +2042,29 @@
 
 <script id="wake-js">
 /*
-  [WAKE 1.0] 语音唤醒授权卡片（仅 role=owner 渲染）
+  [WAKE 1.1] 语音唤醒授权卡片 + 音量滑条（仅 role=owner 渲染）
   ---------------------------------------------------------------------------
   为什么放在 body 第一段（紧接 auth-js）：这里要包一层 window.WebSocket，
   才能「旁听」后端推来的 {type:"wake"} 帧；主脚本在文件靠后位置就会
   创建遥测 socket，装晚了第一根连接就漏掉了。DOM 相关的活全部等
   DOMContentLoaded 再做，所以放前面无害。
 
-  与后端只打这四组接口（不加新接口）：
+  与后端只打这五组接口（不加新接口）：
     GET  /api/wake           读状态
     POST /api/wake           {enabled:true|false} 授权 / 取消
     POST /api/wake/now       叫醒一次
     POST /api/standby        一键待机
-  四个都是仅主人；本脚本在 role !== "owner" 时不建 DOM、也一个都不发。
+    GET  /api/volume         读板子真实音量（开卡片时读一次）
+    POST /api/volume         {value:0..100} 调音量（只在滑条松手时发）
+  全部仅主人；本脚本在 role !== "owner" 时不建 DOM、也一个都不发。
 
   授权只发一次：拿到 /api/auth 的 owner 后 POST {enabled:true} 一次即止。
   轮询、WS 重连、窗口 focus 一律不重发，否则 20 分钟会被无限续期。
   倒计时以服务端为准：本地每秒递减，15 秒 GET 校准一次，WS 的 wake 帧直接采纳。
+
+  音量滑条：拖动时只改本地显示，**只在 change（松手 / 键盘确认）时**发 POST。
+  固件每调一次就写一次 NVS，input 事件一条滑动能发几十个请求，那是真能写坏
+  flash 的用法。所以：input → 只画；change → 发一次。
 */
 (function () {
   'use strict';
@@ -2080,7 +2086,20 @@
     foldPref: null,        // null=跟随视口；true=手动展开；false=手动收起
     tick: null,
     calib: null,
-    wake: { enabled: false, remain: 0, online: '', confirmed: false, error: '' }
+    wake: { enabled: false, remain: 0, online: '', confirmed: false, error: '' },
+    /* 音量：value=界面上显示的值，real=板子确认过的真值（失败时退回它） */
+    vol: {
+      loaded: false,       // GET /api/volume 是否回来过
+      online: '',          // 该接口给的在线判据（'' = 板子未响应）
+      value: null,         // 当前显示值，null = 板子没报过
+      real: null,          // 板子确认过的值
+      drag: false,         // 正在拖（拖动期间不写回 range.value，免得掐断手指）
+      busy: false,         // 有一次 POST 在飞
+      queued: null,        // 在飞期间又松手了一次：记下来，回来再发
+      lastPostAt: 0,       // 刚发过就别让 WS 旧帧把数字顶回去
+      pulseUntil: 0,       // 改成功后数字闪一下绿
+      seq: 0
+    }
   };
 
   var els = {};
@@ -2104,6 +2123,7 @@
     var m;
     try { m = JSON.parse(ev.data); } catch (e) { return; }
     if (!m || typeof m !== 'object') return;
+    if (m.volume !== undefined) adoptVolume(m.volume);      // 板子的真实音量（可能是 null）
     if (m.wake && typeof m.wake === 'object') { adopt(m.wake); return; }
     if (m.type === 'wake') adopt(m.wake || m);
   }
@@ -2222,6 +2242,8 @@
     els.stMain.className = 'wk-main' + (st.k ? ' ' + st.k : '');
     els.stErr.textContent = st.err;
     els.stErr.hidden = !st.err;
+
+    paintVol();          // 音量的置灰 / 未响应 跟着同一份在线状态走
   }
 
   /* ===================== 5. 授权 / 取消 ===================== */
@@ -2339,6 +2361,151 @@
     }).catch(function () {
       finish();
       flash(verb + '失败：连不上后端', 'bad', 8000);
+    });
+  }
+
+  /* ===================== 6.5 音量滑条 ===================== */
+  /* 在线判据：/api/wake 与 WS 帧在持续刷新 S.wake.online，比 /api/volume 的一次性
+     快照更新；两者都没有时才认为「还不知道」，按可用处理，别让滑条一上来就灰。 */
+  function volOffline() {
+    if (S.loaded) return S.wake.online === '';
+    if (S.vol.loaded) return S.vol.online === '';
+    return false;
+  }
+
+  function clampVol(v) {
+    v = Math.round(Number(v));
+    if (!isFinite(v)) return null;
+    return Math.max(0, Math.min(100, v));
+  }
+
+  /* 只画，不发。拖动过程中每一帧都走这里 —— 一个请求都不许发 */
+  function paintVol() {
+    if (!S.mounted || !els.vol) return;
+    var off = volOffline();
+    var v = S.vol.value;
+
+    els.vol.disabled = off;
+    els.vol.classList.toggle('is-off', off);
+    els.vol.setAttribute('aria-valuetext', off ? '板子未响应' : (v === null ? '还没读到' : v + '%'));
+
+    var pct = (v === null ? 0 : v);
+    els.vol.style.setProperty('--p', pct + '%');
+    /* 拖动中不要回写 value：会把手指正按着的把手拽回去 */
+    if (!S.vol.drag && els.vol.value !== String(pct)) els.vol.value = String(pct);
+
+    if (els.volNum) {
+      els.volNum.textContent = off ? '未响应' : (v === null ? '--' : String(v));
+      els.volNum.className = 'wk-vol-num' +
+        (off ? ' warn' : (v === null ? ' dim' : '')) +
+        ((Date.now() < S.vol.pulseUntil) ? ' ok' : '');
+      els.volNum.title = off ? '板子未响应，调不了'
+        : (v === null ? '板子还没报过音量，拖一下就设一个' : '音量 ' + v + '%');
+    }
+  }
+
+  function volPulse(ms) {
+    S.vol.pulseUntil = Date.now() + (ms || 1200);
+    paintVol();
+    setTimeout(function () { if (Date.now() >= S.vol.pulseUntil) paintVol(); }, (ms || 1200) + 40);
+  }
+
+  /* 打开卡片读一次：只读一次，不轮询。之后的真值来自 WS 帧与每次 POST 的返回 */
+  function readVolume() {
+    if (!S.mounted) return;
+    api('/api/volume', { cache: 'no-store' }).then(function (res) {
+      var d = res.d;
+      if (!res.ok || !d) return;
+      S.vol.loaded = true;
+      if (d.online !== undefined) S.vol.online = (d.online === null) ? '' : String(d.online);
+      if (d.volume !== undefined) {
+        var n = (d.volume === null) ? null : clampVol(d.volume);
+        if (d.volume === null || n !== null) { S.vol.real = n; S.vol.value = n; }
+      }
+      paintVol();
+    }).catch(function () { /* 断网：保持 --，连接状态那边会说明 */ });
+  }
+
+  /* WS 帧里的板子音量：拖动中 / 请求在飞 / 刚发完 8 秒内都不采纳，
+     否则会出现「松手后又闪回旧值」 */
+  function adoptVolume(v) {
+    if (!S.mounted) return;
+    if (S.vol.drag || S.vol.busy) return;
+    if (Date.now() - S.vol.lastPostAt < 8000) return;
+    var unknown = (v === null || v === undefined || v === '');
+    var n = unknown ? null : clampVol(v);
+    if (!unknown && n === null) return;
+    if (n === S.vol.real && n === S.vol.value) return;
+    S.vol.real = n;
+    S.vol.value = n;
+    paintVol();
+  }
+
+  function flushVolume() {
+    var q = S.vol.queued;
+    if (q === null || S.vol.busy) return;
+    S.vol.queued = null;
+    if (q === S.vol.real) { S.vol.value = q; paintVol(); return; }
+    sendVolume(q);
+  }
+
+  /* ★ 只在松手（change）时调这个。input 只画不调。 */
+  function sendVolume(v) {
+    v = clampVol(v);
+    if (v === null) return;
+    S.vol.value = v;
+    paintVol();
+
+    if (volOffline()) {                     // 板子不在线：绝不假装改成功
+      S.vol.value = S.vol.real;
+      paintVol();
+      flash('板子未响应，音量没发出去', 'warn', 8000);
+      return;
+    }
+    if (v === S.vol.real) { paintVol(); return; }    // 与板子当前一致：不发（省一次 NVS 写）
+    if (S.vol.busy) { S.vol.queued = v; return; }    // 上一次还在路上：记下来，回来再发
+
+    S.vol.busy = true;
+    S.vol.lastPostAt = Date.now();
+    var seq = ++S.vol.seq;
+    var done = false;
+    var to = setTimeout(function () {
+      if (done) return;
+      done = true;
+      S.vol.busy = false;
+      S.vol.value = (seq === S.vol.seq) ? S.vol.value : S.vol.real;
+      flash('调音量超时，板子没回执', 'warn', 8000);
+      flushVolume();
+    }, 6000);
+
+    postJSON('/api/volume', { value: v }).then(function (res) {
+      if (done) return;
+      done = true; clearTimeout(to); S.vol.busy = false;
+      var d = res.d || {};
+      var got = (d.volume === undefined || d.volume === null) ? null : clampVol(d.volume);
+
+      if (!res.ok) {                                  // 403 / 500
+        S.vol.value = S.vol.real;
+        flash(d.error || ('调音量失败（HTTP ' + res.status + '）'), 'bad', 8000);
+      } else if (d.confirmed === true) {              // 只有板子确认了才算改成功
+        S.vol.real = (got === null) ? v : got;
+        S.vol.value = S.vol.real;
+        volPulse(1100);
+      } else if (d.sent === false) {                  // 压根没发出去
+        S.vol.value = S.vol.real;
+        flash(d.error || '音量没发出去', 'bad', 8000);
+      } else {                                        // 发了，板子没回执：保留用户设的值
+        flash(d.error || '已下发，板子没确认', 'warn', 8000);
+      }
+      if (seq === S.vol.seq) paintVol();
+      flushVolume();
+    }).catch(function () {
+      if (done) return;
+      done = true; clearTimeout(to); S.vol.busy = false;
+      S.vol.value = S.vol.real;
+      paintVol();
+      flash('调音量失败：连不上后端', 'bad', 8000);
+      flushVolume();
     });
   }
 
@@ -2470,6 +2637,12 @@
           '<button class="wk-btn wk-now" id="wkNow" type="button">叫醒一次</button>' +
           '<button class="wk-btn wk-sleep" id="wkSleep" type="button">一键待机</button>' +
         '</div>' +
+        '<div class="wk-vol">' +
+          '<span class="wk-lb" id="wkVolLb">音量</span>' +
+          '<input class="wk-range" id="wkVol" type="range" min="0" max="100" step="1" value="0"' +
+            ' aria-label="音量" aria-valuetext="还没读到">' +
+          '<span class="wk-vol-num dim" id="wkVolNum">--</span>' +
+        '</div>' +
         '<div class="wk-status" id="wkStatus" role="status" aria-live="polite">' +
           '<span class="wk-main">读取中…</span>' +
           '<span class="wk-err" id="wkErr" hidden></span>' +
@@ -2487,6 +2660,8 @@
     els.stErr = card.querySelector('#wkErr');
     els.mini = card.querySelector('#wkMini');
     els.fold = card.querySelector('#wkFold');
+    els.vol = card.querySelector('#wkVol');
+    els.volNum = card.querySelector('#wkVolNum');
 
     /* 开关本体里放一个小圆点做把手（纯装饰，不接收事件） */
     var knob = document.createElement('i');
@@ -2501,6 +2676,25 @@
       S.foldPref = !els.card.classList.contains('is-min');
       applyFold();
     });
+
+    /* ★ 音量：input 只画不发，change（松手 / 键盘确认）才发一次。
+       固件每调一次就写一次 NVS，input 一条滑动能发几十个请求，那是写坏 flash 的用法。 */
+    els.vol.addEventListener('input', function () {
+      S.vol.drag = true;
+      var v = clampVol(els.vol.value);
+      if (v === null) return;
+      S.vol.value = v;            // 只改本地显示
+      paintVol();
+    });
+    els.vol.addEventListener('change', function () {
+      S.vol.drag = false;
+      var v = clampVol(els.vol.value);
+      if (v === null) { paintVol(); return; }
+      sendVolume(v);
+    });
+    /* 手指滑出控件 / 键盘失焦：别让 drag 卡在 true（会挡住 WS 采纳与回写） */
+    els.vol.addEventListener('pointercancel', function () { S.vol.drag = false; paintVol(); });
+    els.vol.addEventListener('blur', function () { S.vol.drag = false; paintVol(); });
   }
 
   function mount() {
@@ -2512,6 +2706,7 @@
       place();
       startTimers();
       grantOnce();
+      readVolume();          // 打开卡片读一次板子真实音量（只此一次，不轮询）
     });
   }
 
@@ -6919,11 +7114,13 @@ body.guest-solo #ctlDock .ctl-warn{
 </script>
 
 <!-- ======================================================================
-     [语音唤醒 · WAKE 1.0]  2026-12-01
+     [语音唤醒 · WAKE 1.1]  2026-12-01
      作用：主人（role=owner）专享的授权卡片 —— 板子本地的唤醒词不认人，
-           改成「默认叫不醒，主人授权 20 分钟」。
+           改成「默认叫不醒，主人授权 20 分钟」；同一张卡里带一行音量滑条。
      权限：只读 /api/auth 的 role；role !== owner 时这张卡不存在，
-           也一个接口都不发（访客调这四个接口后端一律 403）。
+           也一个接口都不发（访客调这五个接口后端一律 403）。
+     音量：GET /api/volume 开卡片读一次；拖动只改显示，**松手才** POST
+           （固件每调一次写一次 NVS，input 连发会把 flash 写坏）。
      位置：卡片本体由 #wakeMount 挂载，脚本按 #ctlDock 的实测位置吸附在
            遥控面板正上方；遥控面板收起 / 竖屏浮层打开时自动让位。
      整段删掉即精确回退：<style id="wake-css"> + <script id="wake-js"> + <div id="wakeMount">
@@ -7027,6 +7224,71 @@ body.guest-solo #ctlDock .ctl-warn{
 .wk-btn.wk-sleep{ color:#ffd9a8; border-color:rgba(255,204,51,.40); background:rgba(255,204,51,.08); }
 .wk-btn.wk-sleep:hover{ color:#fff; background:rgba(255,204,51,.20); }
 
+/* ======================= ③.5 音量滑条 ======================= */
+/* 一行：音量 ──●── 60。拖动只改本地显示，松手（change）才发请求 */
+.wk-vol{ display:flex; align-items:center; gap:6px; margin-top:7px; min-height:24px; }
+.wk-vol .wk-lb{ flex:0 0 auto; }
+
+.wk-range{
+  flex:1 1 auto; min-width:0; width:auto;
+  margin:0; padding:0; height:24px;
+  background:transparent; cursor:pointer;
+  -webkit-appearance:none; appearance:none;
+  touch-action:pan-y;              /* 竖向滚动还给页面，横向拖动才归滑条 */
+}
+.wk-range:focus{ outline:none; }
+/* 轨道：走过的部分青色，剩下暗底；--p 由脚本按当前值写 */
+.wk-range::-webkit-slider-runnable-track{
+  height:4px; border-radius:2px;
+  background:linear-gradient(90deg,
+    rgba(0,229,255,.82) 0, rgba(0,229,255,.82) var(--p,0%),
+    rgba(255,255,255,.13) var(--p,0%), rgba(255,255,255,.13) 100%);
+}
+.wk-range::-moz-range-track{ height:4px; border-radius:2px; background:rgba(255,255,255,.13); }
+.wk-range::-moz-range-progress{ height:4px; border-radius:2px; background:rgba(0,229,255,.82); }
+.wk-range::-webkit-slider-thumb{
+  -webkit-appearance:none; appearance:none;
+  width:13px; height:13px; margin-top:-4.5px; border-radius:50%;
+  background:#eafcff; border:1px solid rgba(0,229,255,.95);
+  box-shadow:0 0 9px rgba(0,229,255,.65);
+  transition:transform .12s;
+}
+.wk-range::-moz-range-thumb{
+  width:13px; height:13px; border-radius:50%;
+  background:#eafcff; border:1px solid rgba(0,229,255,.95);
+  box-shadow:0 0 9px rgba(0,229,255,.65);
+}
+.wk-range:active::-webkit-slider-thumb{ transform:scale(1.14); }
+.wk-range:focus-visible::-webkit-slider-thumb{
+  box-shadow:0 0 0 3px rgba(0,229,255,.26), 0 0 10px rgba(0,229,255,.75);
+}
+
+/* 板子没响应：整条置灰、把手变暗，数字位改写成「未响应」 */
+.wk-range.is-off{ cursor:default; }
+.wk-range.is-off::-webkit-slider-runnable-track{
+  background:linear-gradient(90deg,
+    rgba(150,166,180,.30) 0, rgba(150,166,180,.30) var(--p,0%),
+    rgba(255,255,255,.08) var(--p,0%), rgba(255,255,255,.08) 100%);
+}
+.wk-range.is-off::-moz-range-track{ background:rgba(255,255,255,.08); }
+.wk-range.is-off::-moz-range-progress{ background:rgba(150,166,180,.30); }
+.wk-range.is-off::-webkit-slider-thumb{
+  background:#5d6b78; border-color:rgba(150,166,180,.55); box-shadow:none; transform:none;
+}
+.wk-range.is-off::-moz-range-thumb{
+  background:#5d6b78; border-color:rgba(150,166,180,.55); box-shadow:none;
+}
+
+.wk-vol-num{
+  flex:0 0 auto; min-width:30px; text-align:right; white-space:nowrap;
+  font-size:11.5px; font-weight:700; line-height:1;
+  color:#cfe6f5; font-variant-numeric:tabular-nums;
+  transition:color .2s;
+}
+.wk-vol-num.dim{ color:#4e6274; }
+.wk-vol-num.ok{ color:var(--ok); text-shadow:0 0 12px rgba(34,255,136,.55); }
+.wk-vol-num.warn{ font-size:9px; font-weight:400; letter-spacing:.2px; color:var(--warn); }
+
 /* ======================= ④ 状态行 ======================= */
 .wk-status{
   margin-top:7px; padding-top:6px;
@@ -7061,6 +7323,12 @@ body.guest-solo #ctlDock .ctl-warn{
   .wk-time{ font-size:16px; }
   .wk-btn{ min-height:44px; font-size:11px; }
   .wk-fold{ width:30px; height:30px; }
+  /* 手指调音量：把手做大、整行加高，别让人按到旁边去 */
+  .wk-vol{ min-height:32px; }
+  .wk-range{ height:30px; }
+  .wk-range::-webkit-slider-thumb{ width:17px; height:17px; margin-top:-6.5px; }
+  .wk-range::-moz-range-thumb{ width:17px; height:17px; }
+  .wk-vol-num{ font-size:12px; }
   .wk-status{ font-size:10px; }
   /* 遥控浮层打开时让位给摇杆与面板，否则三者会叠在一起 */
   body.remote-open .wake-card{ display:none; }
@@ -7075,6 +7343,11 @@ body.guest-solo #ctlDock .ctl-warn{
   .wk-time{ font-size:12px; }
   .wk-btn{ min-height:32px; font-size:9.5px; }
   .wk-acts{ margin-top:5px; }
+  .wk-vol{ margin-top:5px; min-height:20px; }
+  .wk-range{ height:20px; }
+  .wk-range::-webkit-slider-thumb{ width:12px; height:12px; margin-top:-4px; }
+  .wk-range::-moz-range-thumb{ width:12px; height:12px; }
+  .wk-vol-num{ font-size:10.5px; }
   .wk-status{ margin-top:5px; padding-top:4px; font-size:9px; }
   .wk-fold{ width:20px; height:20px; }
 }

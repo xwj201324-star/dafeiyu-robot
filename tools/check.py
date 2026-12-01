@@ -141,6 +141,7 @@ def check_frontend_patches():
         "聊天指令提示": "输入指令试试",
         "PWA 清单": 'rel="manifest"',
         "手机布局补丁5": 'id="tune-css"',
+        "防误触补丁": 'id="touch-guard"',
     }
     missing = [name for name, pat in markers.items() if pat not in html]
     if missing:

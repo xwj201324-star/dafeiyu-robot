@@ -5195,8 +5195,45 @@
     overflow-y:auto;
   }
 }
+
+/* ---------- C. 手机防误触（2026-12-01 加） ----------
+   现象：长按摇杆/面板会选中页面文字、弹出"复制/搜索"菜单，正盖在摇杆上，操作被打断。
+   做法：整页禁止选中与长按菜单；日志/对话/密码框例外（那些确实要能复制）。 */
+html, body{
+  -webkit-user-select:none;
+  user-select:none;
+  -webkit-touch-callout:none;          /* iOS 长按菜单 */
+  -webkit-tap-highlight-color:transparent;
+}
+.log-body, .chat-body, #dfyPwBox, input, textarea, code, pre{
+  -webkit-user-select:text;
+  user-select:text;
+}
+/* 摇杆拖动时，页面绝不能跟着滚 */
+#joystick, .jbtn, .remote-fab{ touch-action:none; }
+/* 其它控件：去掉双击缩放延迟，但保留面板内滚动 */
+#ctlDock, .ctldock, .ctl-row, .ctl-range, .ctl-p, .btn, .dock-toggle{
+  touch-action:manipulation;
+}
+#ctlDock, .log-body{ overscroll-behavior:contain; }
 </style>
 
+<!-- 长按菜单兜底拦截：只拦控件区，日志里复制文字不受影响 -->
+<script id="touch-guard">
+(function () {
+  'use strict';
+  function inControl(el) {
+    return !!(el && el.closest && el.closest('#joystick, .jbtn, #ctlDock, .remote-fab, .dock-toggle'));
+  }
+  document.addEventListener('contextmenu', function (e) {
+    if (inControl(e.target)) e.preventDefault();
+  }, { passive: false });
+  // 部分安卓浏览器不认 touch-action，这里再兜一层：拖摇杆时不许滚页面
+  document.addEventListener('touchmove', function (e) {
+    if (e.target && e.target.closest && e.target.closest('#joystick')) e.preventDefault();
+  }, { passive: false });
+})();
+</script>
 
 </body>
 </html>

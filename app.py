@@ -146,6 +146,48 @@ class Drive:
 DRIVE = Drive()
 
 
+# ====================== 掉电账本（没买电压传感器时的免费替代） ======================
+# 这块板子没有电压检测电路，但每次「掉电复位」都会让 uptime 归零。
+# 把每次归零连着当时的动作 / 占空比 / 信号一起记下来，一个月后就能回答：
+#   「到底什么动作最容易把 5V 拉塌」—— 这比一个只有 2V 分辨率的电阻分压有用。
+# 记录落 data_analysis/raw/brownout.jsonl（该目录已在 .gitignore 里）。
+BOOT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "data_analysis", "raw", "brownout.jsonl")
+_boot_events = deque(maxlen=200)
+_last_cmd = {"action": "", "speed": 0, "source": "", "ts": 0.0}
+
+
+def note_command(action: str, speed: int, source: str) -> None:
+    """记下最后一条遥控指令，掉电时一起写进账本"""
+    _last_cmd.update({"action": action, "speed": speed,
+                      "source": source, "ts": round(time.time(), 3)})
+
+
+def note_boot(prev_up: float, new_up: float, frame: dict) -> dict:
+    """设备复位了：记一笔，内存留一份 + 追加一行 JSONL"""
+    ev = {
+        "ts": round(time.time(), 3),
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "prev_uptime": int(prev_up),
+        "new_uptime": int(new_up),
+        "mode": frame.get("mode"),
+        "drive": frame.get("drive"),
+        "pwm": frame.get("motor_pwm"),
+        "rssi": frame.get("wifi_rssi"),
+        "speed_setting": CONTROL_SPEED,
+        "last_cmd": dict(_last_cmd),
+        "clients": len(HUB.clients),
+    }
+    _boot_events.append(ev)
+    try:
+        os.makedirs(os.path.dirname(BOOT_LOG), exist_ok=True)
+        with open(BOOT_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log.warning("掉电账本写入失败：%s", e)
+    return ev
+
+
 # ============================ 平滑随机数模拟器 ============================
 class Smooth:
     def __init__(self, value, lo, hi, noise=0.4, alpha=0.18):
@@ -734,6 +776,7 @@ def build_frame(logs):
         if prev is not None and up < prev - 5:
             log.warning("⚠ 设备重启了！uptime %d → %d —— 掉电复位，多半是电机电流把 5V 拉塌（速度调低或换大电流电源）",
                         int(prev), int(up))
+            note_boot(prev, up, frame)
         _LAST_UPTIME["v"] = up
     # 真机上电机在转，但设备的语音状态还是 Idle，面板会显示 Standby 对不上：
     # 这里按遥控状态补一个 Run，只在设备没进入说话/聆听时生效
@@ -970,6 +1013,7 @@ async def apply_control(action: str, speed: int, source: str = "remote"):
         if REC.recording and source != "replay":
             REC.events.append({"t": round(time.time(), 3), "action": action, "speed": speed})
     DRIVE.set(action, CONTROL_SECONDS)
+    note_command(action, speed, source)
 
     if action == "stop":
         # 停车必须立刻、不等软启动
@@ -1245,6 +1289,39 @@ async def ws_endpoint(ws: WebSocket):
     finally:
         HUB.clients.discard(ws)
         log.info("前端已移除，当前在线 %d 个", len(HUB.clients))
+
+
+@app.get("/api/brownouts")
+async def list_brownouts(limit: int = 50):
+    """掉电账本：设备每次 uptime 归零都记一笔。
+
+    这块板子没有电压检测电路，但掉电复位必然让 uptime 归零 —— 这是供电不足
+    唯一"硬"的证据。把当时的动作/占空比/信号一起记下来，才能回答
+    「到底什么动作最容易把 5V 拉塌」。落盘在 data_analysis/raw/brownout.jsonl。
+    """
+    n = max(1, min(limit, 200))
+    evs: list[dict] = []
+    total = 0
+    # 以文件为准：后端重启后内存就空了，账本不能跟着失忆
+    try:
+        if os.path.isfile(BOOT_LOG):
+            with open(BOOT_LOG, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            total = len(lines)
+            for line in lines[-n:]:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    evs.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    if not evs:                       # 文件还没有 → 用本进程内存里的
+        evs = list(_boot_events)[-n:]
+        total = max(total, len(_boot_events))
+    return {"ok": True, "total": total, "log": BOOT_LOG, "events": evs}
 
 
 if os.path.isdir(WEB_DIR):

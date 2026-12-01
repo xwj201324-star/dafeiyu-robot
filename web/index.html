@@ -1987,6 +1987,25 @@
         var d = res.d || {};
         /* 速度上限 + 主人可见的两个密码（都在 syncAuthMeta 里统一处理） */
         syncAuthMeta(d);
+        /* 密码已启用时，**先认后端给的身份**。
+           以前这里只看 d.required：访客刷新后 required=false（已登录）→ 掉进
+           finishOpen() → AUTH.role='none' → 徽章/限速/权限全丢（2026-12-01 修的 bug）。 */
+        if (res.status === 200 && d.enabled === true) {
+          AUTH.required = true;
+          AUTH.ready = true;
+          var sr = String(d.role || 'none');
+          if (sr === 'guest' || sr === 'viewer') {
+            applyRole('guest');
+            releaseReady();
+          } else if (sr === 'owner' || sr === 'operator') {
+            applyRole('operator');
+            releaseReady();
+          } else {
+            AUTH.role = 'none';
+            showGate('', '');   // 未登录：队列扣住，登录后再放行
+          }
+          return;
+        }
         if (res.status === 200 && d.required === true) {
           AUTH.required = true;
           if (AUTH.token) {
@@ -1999,7 +2018,7 @@
             /* 队列先扣住：登录成功后再一次性放行，避免未授权请求刷后端 */
           }
         } else {
-          finishOpen();      // required=false / 404 / 字段不全 → 与改动前完全一致
+          finishOpen();      // 没启用密码 / 404 / 字段不全 → 与改动前完全一致
         }
       })
       .catch(function () {
@@ -5281,6 +5300,12 @@ html, body{
   touch-action:manipulation;
 }
 #ctlDock, .log-body{ overscroll-behavior:contain; }
+
+/* 访客：数据类功能直接不显示（后端也会 403，这里避免点了才报错） */
+body.is-guest .ctl-rec,
+body.is-guest .ctl-rstate,
+body.is-guest .ctl-csv,
+body.is-guest .ctl-battrow{ display:none !important; }
 </style>
 
 <!-- 长按菜单兜底拦截：只拦控件区，日志里复制文字不受影响 -->

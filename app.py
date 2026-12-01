@@ -1044,7 +1044,12 @@ GUEST_MAX_SPEED = 80
 _SESSIONS: dict = {}           # token -> {id, ip, role, since, last_seen, ua}
 _LOGIN_FAILS: dict = {}        # ip -> [失败时间戳]
 _PUBLIC_PATHS = {"/api/auth", "/api/login"}    # 登录界面必需，免鉴权
-_OWNER_ONLY = {"/api/kick", "/api/sessions"}   # 只有主人能碰
+_OWNER_ONLY = {"/api/kick", "/api/sessions",
+               # 数据产物和录制回放属于主人的东西，访客只能开车、不能带走数据
+               "/api/export.csv", "/api/exports",
+               "/api/record", "/api/record/start", "/api/record/stop",
+               "/api/replay", "/api/replay/stop",
+               "/api/brownouts"}
 _LOCAL_IPS = {"127.0.0.1", "::1"}
 
 # 密码的持久化位置：auth.json（放在项目根，**已在 .gitignore 里**，绝不进版本库）
@@ -1587,7 +1592,8 @@ async def auth_info(request: Request):
     主人还能额外拿到两个密码明文（用来发给朋友），访客拿不到。
     """
     role = request.state.role
-    out = {"ok": True, "required": auth_enabled() and role == "none",
+    out = {"ok": True, "enabled": auth_enabled(),
+           "required": auth_enabled() and role == "none",
            "role": role, "guest_max_speed": GUEST_MAX_SPEED}
     if auth_enabled() and role == "owner":
         out["owner_password"] = AUTH_PASSWORD

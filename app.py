@@ -1228,7 +1228,14 @@ async def health():
         "lights": {
             "backend": True,
             "serial": bool(serial_ok),
-            "wifi": bool(wifi_ok),
+            # 「WiFi」灯问的是**板子有没有连上 WiFi**，不是"数据有没有走 WiFi"。
+            # 走串口时设备照样在 WiFi 上，串口遥测里也带着 rssi —— 用它判断，
+            # 否则串口模式永远显示 WiFi 红，容易误判成"板子掉网了"。
+            "wifi": bool(wifi_ok) or bool(
+                serial_ok
+                and isinstance(LAST_FRAME.get("wifi_rssi"), (int, float))
+                and (LAST_FRAME.get("wifi_rssi") or 0) < 0
+            ),
             "device": bool(serial_ok or wifi_ok),
         },
     })

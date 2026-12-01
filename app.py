@@ -49,6 +49,16 @@ WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 SERIAL_BAUD = 115200
 TICK = 0.5
 SERIAL_FRESH = 2.0
+# WiFi 模式下轮询设备的间隔（秒）。
+# ★ 2026-12-01 23:15 实测（都不插 USB、只走 WiFi）：
+#   - 轮询 0.5 秒一次：板子每 1~2 分钟复位一次，last_rst=INT_WDT
+#   - A/B 验证：把后端整个停 75 秒 → 板子一次都没重启（uptime 覆盖整段）；
+#     一恢复轮询又开始崩 → 触发源在电脑侧的 HTTP 轮询
+#   - 放慢到 1.5 秒：**仍然崩**（150 秒里 uptime 只涨 5 秒）→ 不是频率问题
+#   - 插着 USB 时后端走串口、不做 HTTP 轮询，实测连续 37 分钟无重启
+# 结论：这里的值只是"少敲它几下"，没根治；真正触发点待定位
+# （下一步要"插 USB + 强制 HTTP 轮询 + 抓串口日志"才能拿到 INT_WDT 现场）
+WIFI_POLL = 1.5
 LOG_KEEP = 300
 WARN_DISTANCE = 20.0          # 小于这个距离就发告警
 CONTROL_SPEED = 75            # 遥控速度百分比：实测这套电源 80% 稳、100% 会掉电复位
@@ -553,7 +563,7 @@ def wifi_worker():
                     save_device_host(found)
                     log.info("扫描到设备新地址：%s（DHCP 换了 IP，已更新）", found)
                     WIFI.fails = 0
-        time.sleep(0.5)
+        time.sleep(WIFI_POLL)
 
 KV_RE = re.compile(r"([A-Za-z_]{2,20})\s*[=:]\s*([-+]?\d*\.?\d+|[A-Za-z_]{2,20})")
 ALIAS = {

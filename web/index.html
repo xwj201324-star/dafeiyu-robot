@@ -1291,8 +1291,7 @@
 
   var TOKEN_KEY = 'dfy_token';        // 只进 sessionStorage：关标签页即失效，不落 localStorage
   var ROLE_KEY  = 'dfy_role';
-  var GUEST_CAP = 40;                 // 访客速度上限（%）
-  var PIN_KEY   = 'dfy_pin';          // 本次会话内「退出登录」的口令，仅用于防止共用设备的误操作
+  var GUEST_CAP = 80;                 // 访客速度上限（%），以 /api/auth 的 guest_max_speed 为准
 
   var rawFetch = window.fetch ? window.fetch.bind(window) : null;
   if (!rawFetch) return;              // 极老浏览器：不接管，页面保持原样
@@ -1308,7 +1307,8 @@
   function ssSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
   function ssDel(k) { try { sessionStorage.removeItem(k); } catch (e) {} }
 
-  function isGuest() { return AUTH.role === 'guest' || AUTH.role === 'viewer'; }
+  function isGuest() { return AUTH.role === 'guest'; }
+  function isViewer() { return AUTH.role === 'viewer'; }
 
   /* ============ 1. 接管 fetch：登录前排队，登录后自动带 token ============ */
   window.fetch = function (input, init) {
@@ -1401,6 +1401,16 @@
       '.auth-chip:hover{color:#fff;background:rgba(0,229,255,.2);}',
       '.auth-chip.auth-out{color:#8fa4b8;}',
       '.auth-chip.auth-out:hover{color:#ffd9e0;border-color:rgba(255,45,85,.6);background:rgba(255,45,85,.16);}',
+      '/* ---- 只读角色：驱动入口整体降级，但急停保留 ---- */',
+      'body.role-viewer #joystick .jbtn:not(.stop){ pointer-events:none; opacity:.32; }',
+      'body.role-viewer #ctlSpeed, body.role-viewer #ctlTurn{ pointer-events:none; opacity:.45; }',
+      'body.role-viewer .ctl-p, body.role-viewer .ctl-rb{ pointer-events:none; opacity:.45; }',
+      'body.role-viewer #chatInput, body.role-viewer #chatSend{ opacity:.45; pointer-events:none; }',
+      'body.role-viewer #joystick::before{',
+      '  content:"只读"; position:absolute; left:50%; top:-9px; transform:translateX(-50%);',
+      '  z-index:3; padding:1px 7px; border-radius:2px; font-family:ui-monospace,Consolas,monospace;',
+      '  font-size:9px; letter-spacing:1px; color:#ffcc33; background:rgba(8,12,18,.92);',
+      '  border:1px solid rgba(255,204,51,.45);}',
       '/* ---- 访客限速提示 ---- */',
       '.ctl-cap{display:block;margin:-2px 0 7px;font-size:9.5px;line-height:1.4;color:#ffcc33;letter-spacing:.4px;}',
       '/* ---- 在线会话面板 ---- */',
@@ -1515,7 +1525,7 @@
       if (res.status === 200 && d.ok === true && d.token) {
         AUTH.required = true;
         AUTH.token = String(d.token);
-        AUTH.role = d.role === 'guest' || d.role === 'viewer' ? 'guest' : 'operator';
+        AUTH.role = d.role === 'guest' ? 'guest' : (d.role === 'viewer' ? 'viewer' : 'operator');
         AUTH.lost = false;
         ssSet(TOKEN_KEY, AUTH.token);
         ssSet(ROLE_KEY, AUTH.role);
@@ -1548,7 +1558,7 @@
     ssDel(ROLE_KEY);
     var tags = document.getElementById('authTags');
     if (tags && tags.parentNode) tags.parentNode.removeChild(tags);
-    document.body.classList.remove('is-guest', 'is-operator');
+    document.body.classList.remove('is-guest', 'is-operator', 'auth-on');
     showGate('登录已失效，请重新登录', '会话已过期，重新输入密码即可继续。');
   }
 
@@ -1556,11 +1566,13 @@
   function applyRole(role) {
     AUTH.role = role || 'operator';
     document.body.classList.toggle('is-guest', isGuest());
-    document.body.classList.toggle('is-operator', !isGuest());
+    document.body.classList.toggle('is-operator', AUTH.role === 'operator');
+    document.body.classList.toggle('role-viewer', isViewer());
 
     var paint = function () {
       paintTags();
       if (isGuest()) applyGuest();
+      if (isViewer()) lockViewer();
     };
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', paint);
@@ -1582,13 +1594,14 @@
     tags.id = 'authTags';
 
     var guest = isGuest();
+    var viewer = isViewer();
     var badge = document.createElement('span');
-    badge.className = 'auth-role' + (guest ? ' is-guest' : '');
+    badge.className = 'auth-role' + (guest || viewer ? ' is-guest' : '');
     badge.id = 'authRole';
-    badge.textContent = guest ? '访客 · 限速 ' + GUEST_CAP + '%' : '操作员';
+    badge.textContent = viewer ? '只读' : (guest ? '访客 · 限速 ' + GUEST_CAP + '%' : '操作员');
     tags.appendChild(badge);
 
-    if (!guest) {
+    if (AUTH.role === 'operator') {
       var sb = document.createElement('button');
       sb.type = 'button';
       sb.className = 'auth-chip';
@@ -1646,6 +1659,41 @@
     /* 让原有的 paint() 重画一次（只派发事件，不改它的代码） */
     try { bar.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
   }
+
+  /* 只读角色（旧契约的 viewer）：所有驱动入口禁用，界面不要给出「能操作」的错觉。
+     急停保留可用（安全操作），但服务端一样会拒绝。 */
+  function lockViewer() {
+    var bar = document.getElementById('ctlSpeed');
+    var turn = document.getElementById('ctlTurn');
+    if (bar) bar.disabled = true;
+    if (turn) turn.disabled = true;
+
+    var presets = document.querySelectorAll('.ctl-p');
+    for (var i = 0; i < presets.length; i++) presets[i].disabled = true;
+
+    var ids = ['chatInput', 'chatSend', 'ctlRec', 'ctlRecStop', 'ctlReplay'];
+    for (var k = 0; k < ids.length; k++) {
+      var el = document.getElementById(ids[k]);
+      if (el) el.disabled = true;
+    }
+    var inp = document.getElementById('chatInput');
+    if (inp) inp.placeholder = '只读账号：不可发送指令';
+
+    var jb = document.querySelectorAll('#joystick .jbtn:not(.stop)');
+    for (var j = 0; j < jb.length; j++) jb[j].setAttribute('aria-disabled', 'true');
+  }
+
+  /* 只读：键盘开车也一并拦掉（在 window 捕获阶段就截住，不落到原脚本的监听上） */
+  window.addEventListener('keydown', function (e) {
+    if (!document.body.classList.contains('role-viewer')) return;
+    var t = e.target && e.target.tagName;
+    if (t === 'INPUT' || t === 'TEXTAREA') return;
+    if (/^(KeyW|KeyA|KeyS|KeyD|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Space)$/.test(e.code)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+    }
+  }, true);
 
   function doLogout() {
     var fired = false;
@@ -1710,6 +1758,14 @@
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && drawer && !drawer.hidden) closeSessions();
     });
+    /* 点面板外部也关闭：它只是「页头下方的一个浮层」，不该长期压在数据上 */
+    document.addEventListener('pointerdown', function (e) {
+      if (!drawer || drawer.hidden) return;
+      if (drawer.contains(e.target)) return;
+      var btn = document.getElementById('authSess');
+      if (btn && btn.contains(e.target)) return;
+      closeSessions();
+    }, true);
   }
 
   function setSessMsg(text, bad) {
@@ -1848,12 +1904,16 @@
       .then(function (res) {
         clearTimeout(timer);
         var d = res.d || {};
+        // 访客速度上限以后端为准（后端默认 80 = 硬件安全线；想收紧改 auth.json 即可）
+        if (d && typeof d.guest_max_speed === 'number' && d.guest_max_speed > 0) {
+          GUEST_CAP = Math.max(10, Math.min(100, d.guest_max_speed));
+        }
         if (res.status === 200 && d.required === true) {
           AUTH.required = true;
           if (AUTH.token) {
             /* 同一标签页刷新：沿用会话里的 token，先放行；失效时第一个 401 会踢回登录 */
             AUTH.ready = true;
-            applyRole(savedRole === 'guest' || savedRole === 'viewer' ? 'guest' : 'operator');
+            applyRole(savedRole === 'guest' ? 'guest' : (savedRole === 'viewer' ? 'viewer' : 'operator'));
             releaseReady();
           } else {
             showGate('', '');
@@ -4672,7 +4732,7 @@
     .hdr-time{ margin-left:auto; }
 
     .dash{
-      grid-template-columns:minmax(0,1.12fr) minmax(0,.88fr);
+      grid-template-columns:minmax(0,.92fr) minmax(0,1.08fr);
       grid-template-rows:none;
       grid-auto-rows:auto;
       grid-template-areas:
@@ -4685,7 +4745,13 @@
       overflow:auto;
     }
     .area-status{ min-height:168px; }
-    .area-chart{ min-height:168px; }
+    /* 曲线面板：窄的时候标题和数值会抢一行，这里让 chip 整块换到第二行并右对齐，
+       不再被挤压、也不会溢出面板；同时把面板给高一点，保住绘图区 */
+    .area-chart{ min-height:186px; }
+    .area-chart .panel-title small{ display:none; }
+    .area-chart .panel-head{ flex-wrap:wrap; gap:4px 8px; align-content:flex-start; }
+    .area-chart .chips{ flex:0 0 auto; margin-left:auto; gap:4px; }
+    .area-chart .chip{ padding:0 6px; }
     .area-logs{ height:auto; min-height:150px; max-height:240px; }
     .area-gauges{ min-height:170px; }
     .area-counter{ min-height:176px; }
@@ -4730,6 +4796,11 @@
     .area-status,
     .area-chart,
     .area-logs{ min-height:0; max-height:none; }
+    /* 短屏优先给曲线留宽度：标题副文案隐藏、chip 收紧，避免标题和数值打架 */
+    .area-chart .panel-title small{ display:none; }
+    .area-chart .panel-head{ gap:6px; }
+    .area-chart .chips{ gap:4px; }
+    .area-chart .chip{ padding:0 6px; }
     .panel{ padding:9px 11px; }
     .panel-head{ margin-bottom:5px; }
     .status-value{ font-size:24px; }

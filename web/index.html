@@ -1987,23 +1987,23 @@
         var d = res.d || {};
         /* 速度上限 + 主人可见的两个密码（都在 syncAuthMeta 里统一处理） */
         syncAuthMeta(d);
-        /* 密码已启用时，**先认后端给的身份**。
-           以前这里只看 d.required：访客刷新后 required=false（已登录）→ 掉进
-           finishOpen() → AUTH.role='none' → 徽章/限速/权限全丢（2026-12-01 修的 bug）。 */
+        /* 密码已启用时，先看后端怎么判这条连接：
+             - 后端说"还要登录"（role=none）→ 挂起请求 + 弹登录层
+             - 后端已授权（本机 owner / 已登录 guest）→ 一律放行，按 role 落地界面
+           踩过的坑：之前在这种"已授权但没 token"的情况下也设了 AUTH.required=true，
+           结果前端把自己造出 401、一个请求都不发 → 页面全卡、WS 不连（2026-12-01）。 */
         if (res.status === 200 && d.enabled === true) {
-          AUTH.required = true;
-          AUTH.ready = true;
           var sr = String(d.role || 'none');
-          if (sr === 'guest' || sr === 'viewer') {
-            applyRole('guest');
-            releaseReady();
-          } else if (sr === 'owner' || sr === 'operator') {
-            applyRole('operator');
-            releaseReady();
-          } else {
+          AUTH.ready = true;
+          if (d.required === true || sr === 'none') {
+            AUTH.required = true;          // 确实要登录：队列继续扣住
             AUTH.role = 'none';
-            showGate('', '');   // 未登录：队列扣住，登录后再放行
+            showGate('', '');
+            return;
           }
+          AUTH.required = false;           // 已授权：让所有请求正常出去
+          applyRole(sr === 'guest' || sr === 'viewer' ? 'guest' : 'operator');
+          releaseReady();
           return;
         }
         if (res.status === 200 && d.required === true) {

@@ -1532,7 +1532,12 @@
         if (pwdEl) pwdEl.value = '';
         hideGate();
         applyRole(AUTH.role);
-        if (!AUTH.ready) { AUTH.ready = true; releaseReady(); }
+        /* 关键：boot() 在「需要登录」分支里已经把 AUTH.ready 置 true 了，
+           如果这里还按 !AUTH.ready 判断，队列永远不会放行 ——
+           表现是登录后所有 /api 请求挂起、只有 WebSocket 还有数据。
+           所以无条件 resolve 一次（Promise 重复 resolve 是安全的）。 */
+        AUTH.ready = true;
+        releaseReady();
         refreshAuthMeta();      /* 登录成功立刻补一次：主人要能当场看到访客密码 */
       } else if (res.status === 429) {
         setErr(d.error || '尝试过于频繁，请稍后再试');
@@ -5322,6 +5327,1021 @@ body.is-guest .ctl-battrow{ display:none !important; }
   document.addEventListener('touchmove', function (e) {
     if (e.target && e.target.closest && e.target.closest('#joystick')) e.preventDefault();
   }, { passive: false });
+})();
+</script>
+
+
+<!-- ======================================================================
+     [OPS 1.0] 掌机模式 / 访客极简 / 断线横幅 / 日志筛选 / 省电 / 模型角标
+     2026-12-01 追加层：整段是新增的 <style> 与 <script>，没有改动上面任何一行。
+     整段删掉即可完全回到追加前（受保护补丁 1–9 均在原位置，未触碰）。
+     改动点：
+       ① 横屏掌机模式：底部遥控条（左方向键 / 中速度 / 右急停），内容在上半屏
+       ② 访客极简：只留状态 + 方向键 + 档位 + 急停
+       ③ 断线横幅：顶栏下方一条明确提示，并说明数字是最后一次的
+       ④ 日志筛选：只看 WARN/ERROR + 关键字搜索
+       ⑤ 省电模式：关掉 3D 车与曲线（含 WebGL 上下文与图表重绘），只留数字
+       ⑥ 模型角标：sim_fields 里的字段标「模型」，避免把推算值当实测值
+     ====================================================================== -->
+<style id="ops-css">
+/* ======================= ① 断线横幅 ======================= */
+.net-bar{
+  flex:0 0 auto;
+  display:flex;
+  align-items:center;
+  gap:8px;
+  padding:5px 14px;
+  font-size:11.5px;
+  line-height:1.35;
+  color:#ffd9e0;
+  background:linear-gradient(90deg, rgba(255,45,85,.26), rgba(255,45,85,.05) 72%);
+  border-bottom:1px solid rgba(255,45,85,.45);
+  box-shadow:0 8px 24px -14px rgba(255,45,85,.85);
+}
+.net-bar[hidden]{ display:none !important; }
+/* 横幅已经把话说清楚了，页头那条重复的红字收起来（只是在断开期间隐藏） */
+body.net-down .conn{ display:none !important; }
+.net-bar .nb-dot{
+  flex:0 0 9px; width:9px; height:9px; border-radius:50%;
+  background:#ff2d55; box-shadow:0 0 10px rgba(255,45,85,.95);
+  animation:flash .9s steps(2,end) infinite;
+}
+.net-bar b{ color:#fff; font-weight:800; letter-spacing:.4px; white-space:nowrap; }
+.net-bar .nb-txt{ color:#ffc2cd; white-space:nowrap; }
+/* 窄屏：横幅允许换行，别把「最后数据时间」挤成省略号 */
+@media (max-width:699px){
+  .net-bar{ flex-wrap:wrap; row-gap:2px; padding:4px 10px; }
+  .net-bar b{ font-size:11px; }
+  .net-bar .nb-txt{ font-size:10.5px; }
+  .net-bar .nb-sub{
+    margin-left:0; width:100%;
+    font-size:9.5px; white-space:normal;
+  }
+}
+.net-bar .nb-sub{
+  margin-left:auto;
+  font-family:var(--mono);
+  font-size:10.5px;
+  color:#e9b6c0;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+
+/* ======================= ② 日志筛选 ======================= */
+.log-filters{ display:flex; align-items:center; gap:6px; min-width:0; }
+.log-fw{
+  font-family:var(--mono);
+  font-size:9.5px;
+  letter-spacing:1px;
+  padding:3px 8px;
+  cursor:pointer;
+  color:#9db0c2;
+  background:rgba(0,229,255,.06);
+  border:1px solid rgba(0,229,255,.25);
+  border-radius:3px;
+  transition:color .16s, background .16s, border-color .16s, box-shadow .16s;
+}
+.log-fw:hover{ color:#fff; background:rgba(0,229,255,.18); }
+.log-fw.on{
+  color:#ffcc33;
+  border-color:rgba(255,204,51,.7);
+  background:rgba(255,204,51,.16);
+  box-shadow:0 0 12px rgba(255,204,51,.3);
+}
+.log-search{
+  width:104px;
+  min-width:0;
+  padding:3px 7px;
+  font-family:var(--mono);
+  font-size:10px;
+  color:var(--txt);
+  background:rgba(0,229,255,.06);
+  border:1px solid rgba(0,229,255,.26);
+  border-radius:3px;
+  outline:none;
+  -webkit-appearance:none;
+  appearance:none;
+}
+.log-search::placeholder{ color:#4e6274; }
+.log-search:focus{ border-color:var(--cy); box-shadow:0 0 12px rgba(0,229,255,.28); }
+.log-count{ font-family:var(--mono); font-size:9.5px; color:#6f8296; white-space:nowrap; }
+.log-line.hide-line{ display:none !important; }
+.log-line.hit{
+  background:rgba(255,204,51,.10);
+  border-left-color:rgba(255,204,51,.65);
+}
+.log-line.hit .m{ color:#fff2c8; }
+
+/* 日志里被高亮命中的关键字由 .hit 整行承担，不再拆词包标签（避免破坏原有文本结构） */
+
+/* ======================= ③ 省电开关 ======================= */
+.ps-btn{
+  flex:0 0 auto;
+  font-family:var(--mono);
+  font-size:10px;
+  letter-spacing:1px;
+  padding:4px 10px;
+  cursor:pointer;
+  color:#8fa4b8;
+  background:rgba(0,229,255,.05);
+  border:1px solid rgba(0,229,255,.22);
+  border-radius:3px;
+  transition:color .16s, background .16s, border-color .16s, box-shadow .16s;
+}
+.ps-btn:hover{ color:#fff; border-color:rgba(0,229,255,.55); }
+.ps-btn.on{
+  color:#22ff88;
+  border-color:rgba(34,255,136,.6);
+  background:rgba(34,255,136,.12);
+  box-shadow:0 0 14px rgba(34,255,136,.28);
+}
+
+/* 省电：关掉「最贵」的三样 —— 3D 车、曲线、仪表盘；同时停掉全页呼吸动画 */
+body.power-save::after{ animation:none !important; opacity:.26; }
+body.power-save .status-panel{ animation:none !important; }
+body.power-save .area-chart,
+body.power-save .area-gauges,
+body.power-save .area-drive{ display:none !important; }
+body.power-save .dash{
+  display:flex !important;
+  flex-direction:column;
+  gap:10px;
+  overflow:auto;
+  grid-template-areas:none;
+}
+/* 声波条是「每帧写 style.height」的动画（扩展 2 里那段 rAF），省电时连它一起关：
+   面板留着，但不再有一个每秒 60 次触发样式/布局的装饰 */
+body.power-save #wave,
+body.power-save .wave-mirror{ display:none !important; }
+body.power-save .area-status{ flex:0 0 auto; min-height:176px; order:-2; }
+body.power-save .area-counter{ order:-1; }
+body.power-save .area-counter{ flex:0 0 auto; min-height:184px; }
+body.power-save .area-chat{ flex:0 0 auto; min-height:200px; }
+body.power-save .area-logs{ flex:1 1 auto; min-height:180px; height:auto; max-height:none; }
+
+/* ======================= ④ 模型角标 ======================= */
+.sim-tag{
+  display:none;
+  font-style:normal;
+  font-size:8px;
+  line-height:1;
+  letter-spacing:.6px;
+  padding:1px 3px;
+  margin-left:3px;
+  border-radius:2px;
+  color:rgba(255,204,51,.78);
+  border:1px solid rgba(255,204,51,.32);
+  background:rgba(255,204,51,.07);
+  vertical-align:1px;
+  white-space:nowrap;
+}
+.is-sim > .sim-tag,
+.is-sim .sim-tag{ display:inline-block; }
+
+/* ======================= ⑤ 访客极简 ======================= */
+.guest-card{ display:none; flex-direction:column; min-height:0; }
+body.guest-solo .guest-card{ display:flex; }
+body.guest-full .guest-card{ display:none !important; }   /* 切到完整仪表盘后别再重复一张卡 */
+.gc-badge{
+  font-family:var(--mono); font-size:10px; letter-spacing:1px;
+  color:#ffcc33; border:1px solid rgba(255,204,51,.45);
+  border-radius:3px; padding:1px 7px; background:rgba(255,204,51,.08);
+}
+.gc-state{ display:flex; align-items:baseline; gap:10px; margin:2px 0 14px; flex-wrap:wrap; }
+.gc-state #gcState{
+  font-size:clamp(30px, 9vw, 46px);
+  font-weight:800;
+  letter-spacing:2px;
+  line-height:1.05;
+  color:#eaf6ff;
+  text-shadow:0 0 26px rgba(0,229,255,.45);
+}
+.gc-emo{ font-family:var(--mono); font-size:12px; color:#8fa4b8; letter-spacing:1px; }
+.gc-grid{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+.gc-cell{
+  display:flex; align-items:baseline; justify-content:space-between; gap:6px;
+  padding:9px 11px;
+  border:1px solid rgba(0,229,255,.16);
+  border-radius:4px;
+  background:rgba(0,229,255,.04);
+  min-width:0;
+}
+.gc-cell .k{ font-size:10px; letter-spacing:1px; color:#6f8296; white-space:nowrap; }
+.gc-cell .v{ font-family:var(--mono); font-size:16px; color:#dff3ff; white-space:nowrap; }
+.gc-cell .v i{ font-style:normal; font-size:9px; color:#6f8296; margin-left:2px; }
+.gc-cell .v b{ font-weight:700; }
+.gc-cell .v b.ok{ color:#22ff88; }
+.gc-cell .v b.warn{ color:#ffcc33; }
+.gc-cell .v b.bad{ color:#ff2d55; }
+.gc-foot{
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  margin-top:14px; padding-top:10px;
+  border-top:1px dashed rgba(255,255,255,.08);
+  font-size:10px; color:#6f8296; line-height:1.5;
+}
+.gc-more{
+  flex:0 0 auto;
+  font-family:var(--mono); font-size:10px; letter-spacing:1px;
+  color:#9db0c2; background:rgba(0,229,255,.06);
+  border:1px solid rgba(0,229,255,.28); border-radius:3px;
+  padding:7px 10px; min-height:34px; cursor:pointer;
+}
+.gc-more:hover{ color:#fff; background:rgba(0,229,255,.18); }
+
+body.guest-solo .dash > .panel:not(.area-guest){ display:none !important; }
+body.guest-solo .dash{
+  display:flex !important;
+  flex-direction:column;
+  justify-content:center;
+  gap:10px;
+  overflow:hidden;
+  padding:10px calc(10px + env(safe-area-inset-left)) calc(346px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-right));
+}
+body.guest-solo .remote-fab,
+body.guest-solo .remote-scrim{ display:none !important; }
+
+/* 访客：方向键居中放大，档位 + 急停横在底部 */
+body.guest-solo #joystick{
+  display:grid !important;
+  position:fixed !important;
+  left:50% !important; right:auto !important;
+  margin-left:-98px;
+  bottom:calc(140px + env(safe-area-inset-bottom)) !important;
+  top:auto !important;
+  width:196px !important; height:196px !important;
+  z-index:83 !important;
+}
+body.guest-solo #ctlDock{
+  display:flex !important;
+  position:fixed !important;
+  left:calc(10px + env(safe-area-inset-left)) !important;
+  right:calc(10px + env(safe-area-inset-right)) !important;
+  bottom:calc(10px + env(safe-area-inset-bottom)) !important;
+  top:auto !important;
+  width:auto !important;
+  height:122px !important;
+  max-height:none !important;
+  align-items:center;
+  align-content:center;
+  flex-wrap:wrap;
+  row-gap:6px;
+  column-gap:8px;
+  padding:8px 10px;
+  overflow:visible;
+  z-index:84;
+}
+
+/* 极简 / 完整 切换后的小圆钮 */
+.mini-fab{
+  position:fixed;
+  left:calc(14px + env(safe-area-inset-left));
+  bottom:calc(16px + env(safe-area-inset-bottom));
+  z-index:84;
+  padding:9px 14px;
+  font-family:var(--mono);
+  font-size:11px;
+  letter-spacing:1px;
+  color:var(--cy);
+  background:rgba(6,10,16,.94);
+  border:1px solid rgba(0,229,255,.5);
+  border-radius:20px;
+  box-shadow:0 0 18px rgba(0,229,255,.3);
+  cursor:pointer;
+}
+.mini-fab[hidden]{ display:none !important; }
+
+/* 访客 / 掌机共用的「条形遥控」内部排布 */
+body.guest-solo #ctlDock .ctldock-title,
+body.guest-solo #ctlDock .dock-toggle,
+body.guest-solo #ctlDock .ctl-key,
+body.guest-solo #ctlDock .ctl-diag,
+body.guest-solo #ctlDock .ctl-rec,
+body.guest-solo #ctlDock .ctl-rstate,
+body.guest-solo #ctlDock .ctl-csv,
+body.guest-solo #ctlDock .ctl-battrow,
+body.guest-solo #ctlDock .ctl-turnrow,
+body.guest-solo #ctlDock .ctl-cap{ display:none !important; }
+body.guest-solo #ctlDock .ctl-row{ flex:1 1 100%; margin:0; min-width:0; }
+body.guest-solo #ctlDock .ctl-presets{ flex:1 1 auto; margin:0; }
+body.guest-solo #ctlDock .ctl-p{ min-width:52px; height:44px; font-size:11px; }
+body.guest-solo #ctlDock .ctl-stop{
+  flex:0 0 auto; width:auto; min-width:110px; height:46px;
+  margin:0; padding:0 14px; font-size:12px;
+}
+body.guest-solo #ctlDock .ctl-warn{
+  position:absolute; left:8px; right:8px; bottom:calc(100% + 4px);
+  margin:0; padding:4px 8px; border-radius:3px;
+  background:rgba(8,12,18,.96); border:1px solid rgba(255,204,51,.45);
+}
+
+/* ======================= ⑥ 横屏掌机模式 =======================
+   条件：横向 + 高度 ≤ 560px（手机横屏 / 分屏下半区）。
+   做法：内容压在上半屏（状态 / 曲线 / 日志三列），底部一条遥控横条。
+   不锁方向、不强制全屏，纯按视口尺寸判断。 */
+@media (orientation:landscape) and (max-height:560px){
+  html, body{
+    height:100vh;
+    height:100dvh;
+    overflow:hidden !important;
+    padding-bottom:0 !important;
+  }
+  .header{
+    flex-wrap:nowrap;
+    gap:8px;
+    padding:4px calc(8px + env(safe-area-inset-right)) 4px calc(8px + env(safe-area-inset-left));
+  }
+  .brand h1{ font-size:12px; letter-spacing:1px; }
+  .brand span{ display:none; }
+  .conn{ order:0; flex-basis:auto; gap:6px; }
+  .conn-text{ font-size:10px; }
+  .hdr-time{ margin-left:auto; font-size:10px; }
+  .ps-btn{ padding:2px 7px; font-size:9px; }
+  .net-bar{ padding:3px 8px; font-size:10px; }
+  .net-bar .nb-sub{ font-size:9px; }
+
+  .dash{
+    display:grid !important;
+    grid-template-columns:150px minmax(0,1fr) minmax(0,266px);
+    grid-template-rows:minmax(0,1fr);
+    grid-template-areas:"status chart logs";
+    gap:6px;
+    padding:6px calc(6px + env(safe-area-inset-right)) calc(154px + env(safe-area-inset-bottom)) calc(6px + env(safe-area-inset-left));
+    overflow:hidden;
+  }
+  .area-status{ grid-area:status; min-height:0; }
+  .area-chart{ grid-area:chart; min-height:0; }
+  .area-logs{ grid-area:logs; min-height:0; max-height:none; height:auto; }
+  .area-gauges, .area-counter, .area-chat, .area-drive{ display:none !important; }
+  .panel{ padding:6px 8px; }
+  .panel-head{ margin-bottom:4px; min-height:0; }
+  .panel-title{ font-size:10px; letter-spacing:1px; }
+  .panel-title small{ display:none; }
+  .status-value{ font-size:17px; line-height:1.1; }
+  .status-meta{ padding-top:4px; font-size:9px; }
+  .emo-row{ font-size:9px; }
+  .chip{ font-size:8.5px; padding:1px 5px; }
+  .chip b{ font-size:9.5px; }
+  .area-chart .chips{ gap:4px; }
+  .log-body{ font-size:9px; line-height:1.45; padding:4px 14px 3px 6px; }
+  .log-line{ gap:5px; }
+  .log-line .t{ font-size:8.5px; }
+  .log-line .lv{ flex-basis:40px; font-size:8px; }
+  .log-filters{ gap:4px; }
+  .log-search{ width:68px; padding:2px 5px; font-size:9px; }
+  .log-count{ display:none; }
+  .log-state{ display:none; }
+  #clearBtn{ display:none; }
+  .log-fw{ padding:2px 6px; font-size:8.5px; }
+  .remote-fab, .remote-scrim{ display:none !important; }
+
+  /* 底部遥控条：左方向键 —— 中速度 —— 右急停 */
+  #joystick{
+    display:grid !important;
+    position:fixed !important;
+    left:calc(8px + env(safe-area-inset-left)) !important;
+    right:auto !important; top:auto !important;
+    bottom:calc(8px + env(safe-area-inset-bottom)) !important;
+    width:140px !important; height:140px !important;
+    z-index:83 !important;
+  }
+  #ctlDock{
+    display:flex !important;
+    position:fixed !important;
+    left:calc(156px + env(safe-area-inset-left)) !important;
+    right:calc(8px + env(safe-area-inset-right)) !important;
+    top:auto !important;
+    bottom:calc(8px + env(safe-area-inset-bottom)) !important;
+    width:auto !important;
+    height:140px !important;
+    max-height:none !important;
+    align-items:center;
+    gap:10px;
+    padding:8px 12px;
+    overflow:visible !important;
+    z-index:84;
+  }
+  #ctlDock .ctldock-title,
+  #ctlDock.dock-collapsed .ctldock-title,
+  #ctlDock .dock-toggle,
+  #ctlDock .ctl-key,
+  #ctlDock .ctl-diag,
+  #ctlDock .ctl-rec,
+  #ctlDock .ctl-rstate,
+  #ctlDock .ctl-csv,
+  #ctlDock .ctl-battrow,
+  #ctlDock .ctl-turnrow,
+  #ctlDock .ctl-cap{ display:none !important; }
+  #ctlDock .ctl-row{ flex:1 1 auto; margin:0; min-width:0; }
+  #ctlDock .ctl-row:nth-of-type(1){ flex:1 1 auto; }
+  #ctlDock .ctl-presets{ flex:0 0 auto; margin:0; gap:6px; }
+  #ctlDock .ctl-p{ min-width:44px; height:48px; padding:0 10px; font-size:11px; }
+  #ctlDock .ctl-stop{
+    flex:0 0 auto; width:auto; min-width:104px; height:58px;
+    margin:0; padding:0 16px; font-size:13px;
+  }
+  /* 80% 超速提示：放进条内顶部（滑条是垂直居中的，那里正好空着），
+     不要浮在条外面 —— 浮在外面会压住上面的曲线和日志底部 */
+  #ctlDock .ctl-warn{
+    position:absolute; left:10px; right:10px; top:2px; bottom:auto;
+    margin:0; padding:2px 8px; border-radius:3px;
+    font-size:9px; line-height:1.3;
+    background:rgba(8,12,18,.96); border:1px solid rgba(255,204,51,.45);
+  }
+  /* 滑条：视觉轨道仍细，手势区抬到 44px（手机好按） */
+  #ctlDock .ctl-range{
+    height:44px;
+    background:transparent;
+  }
+  #ctlDock .ctl-range::-webkit-slider-runnable-track{
+    height:4px; border-radius:4px;
+    background:linear-gradient(90deg,#00e5ff,#a855f7);
+  }
+  #ctlDock .ctl-range::-moz-range-track{
+    height:4px; border-radius:4px;
+    background:linear-gradient(90deg,#00e5ff,#a855f7);
+  }
+  #ctlDock .ctl-range::-webkit-slider-thumb{
+    width:22px; height:22px; margin-top:-9px;
+  }
+  #ctlDock .ctl-range::-moz-range-thumb{
+    width:22px; height:22px; border:2px solid #00e5ff; border-radius:50%;
+    background:#eaf6ff;
+  }
+
+  /* 省电 + 掌机：只留状态与日志 */
+  body.power-save .dash{
+    display:grid !important;
+    grid-template-columns:158px minmax(0,1fr);
+    grid-template-areas:"status logs";
+  }
+  body.power-save .area-counter{ display:none !important; }
+
+  /* 访客极简 + 横屏：一句状态 + 方向键 + 档位，遥控条与上面完全一致 */
+  body.guest-solo .dash{
+    display:flex !important;
+    align-items:stretch;
+    justify-content:center;
+    padding:6px calc(6px + env(safe-area-inset-right)) calc(154px + env(safe-area-inset-bottom)) calc(6px + env(safe-area-inset-left));
+  }
+  body.guest-solo .guest-card{ max-height:100%; overflow:auto; }
+  body.guest-solo .gc-state{ margin:0 0 8px; }
+  body.guest-solo .gc-state #gcState{ font-size:24px; }
+  body.guest-solo .gc-grid{ grid-template-columns:repeat(4, minmax(0,1fr)); }
+  body.guest-solo .gc-foot{ margin-top:8px; padding-top:6px; }
+  body.guest-solo #joystick{
+    left:calc(8px + env(safe-area-inset-left)) !important;
+    margin-left:0;
+    bottom:calc(8px + env(safe-area-inset-bottom)) !important;
+    width:140px !important; height:140px !important;
+  }
+  body.guest-solo #ctlDock{
+    left:calc(156px + env(safe-area-inset-left)) !important;
+    right:calc(8px + env(safe-area-inset-right)) !important;
+    bottom:calc(8px + env(safe-area-inset-bottom)) !important;
+    height:140px !important;
+    flex-wrap:nowrap;
+  }
+  body.guest-solo #ctlDock .ctl-row{ flex:1 1 auto !important; }
+  body.guest-solo #ctlDock .ctl-p{ min-width:44px; height:48px; }
+  body.guest-solo #ctlDock .ctl-stop{ height:56px; }
+}
+</style>
+
+<script id="ops-js">
+/*
+  [OPS 1.0 脚本]
+  只做「旁挂」：读现有 DOM、往页面里补自己需要的元素，不改上面任何函数与变量。
+  依赖：connBox[data-state]（连接状态）、lastValue（最后一帧时间）、
+        statusValue / emoCn / distChip / voltChip / driveBadge（现成的显示位）。
+*/
+(function () {
+  'use strict';
+
+  var doc = document;
+  var body = doc.body;
+  var $ = function (id) { return doc.getElementById(id); };
+  var BOOT_AT = Date.now();
+
+  function mk(tag, cls, txt) {
+    var e = doc.createElement(tag);
+    if (cls) e.className = cls;
+    if (txt != null) e.textContent = txt;
+    return e;
+  }
+  function p2(n) { return n < 10 ? '0' + n : '' + n; }
+  function hhmmss(ts) {
+    var d = new Date(ts || Date.now());
+    return p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds());
+  }
+
+  var header = doc.querySelector('.header');
+  var connBox = $('connBox');
+  var lastValue = $('lastValue');
+
+  /* ==================================================================
+     ① 断线横幅
+     显示条件：从「连上过」变成断开，或页面打开 3.5 秒仍没连上。
+     之所以不只看 data-state：重连的那 2 秒状态会切成 "connecting"，
+     若只在 disconnected 显示，横幅会每 2 秒闪一下。
+     ================================================================== */
+  var netBar = null, downSince = 0, sawConnected = false, lastFrameTs = 0;
+
+  function buildNetBar() {
+    if (netBar || !header) return;
+    netBar = mk('div', 'net-bar');
+    netBar.id = 'netBar';
+    netBar.hidden = true;
+    netBar.setAttribute('role', 'status');
+    netBar.setAttribute('aria-live', 'polite');
+    netBar.innerHTML =
+      '<span class="nb-dot" aria-hidden="true"></span>' +
+      '<b>后端未连接</b>' +
+      '<span class="nb-txt" id="nbTxt">正在重试（每 2 秒一次）</span>' +
+      '<span class="nb-sub" id="nbSub">下面显示的是最后一次数据</span>';
+    header.insertAdjacentElement('afterend', netBar);
+  }
+
+  function tickNet() {
+    if (!connBox) return;
+    var st = connBox.getAttribute('data-state');
+
+    if (st === 'connected') {
+      sawConnected = true;
+      downSince = 0;
+      if (netBar && !netBar.hidden) netBar.hidden = true;
+      body.classList.remove('net-down');
+      return;
+    }
+
+    if (!downSince) {
+      if (!sawConnected && Date.now() - BOOT_AT < 3500) return;   // 刚打开：给 3.5 秒连接时间
+      downSince = Date.now();
+    }
+    if (!netBar) return;
+    if (netBar.hidden) netBar.hidden = false;
+    body.classList.add('net-down');
+
+    var txt = $('nbTxt');
+    if (txt) {
+      txt.textContent = (st === 'connecting')
+        ? '正在重试（每 2 秒一次）'
+        : '连接已断开，每 2 秒自动重连';
+    }
+    var sub = $('nbSub');
+    if (sub) {
+      sub.textContent = lastFrameTs
+        ? ('下面显示的是 ' + hhmmss(lastFrameTs) + ' 的最后一次数据')
+        : '还没收到过数据，图表是空的';
+    }
+  }
+
+  if (lastValue) {
+    new MutationObserver(function () { lastFrameTs = Date.now(); })
+      .observe(lastValue, { childList: true, characterData: true, subtree: true });
+  }
+
+  /* ==================================================================
+     ② 日志：只看 WARN/ERROR + 关键字搜索
+     不改原有 addLogLine，只对已上屏的 .log-line 打两个类：
+       .hide-line  → 不匹配，隐藏
+       .hit        → 命中关键字，整行高亮
+     新行靠 MutationObserver 自动套用，所以「新来的日志」也会被过滤。
+     ================================================================== */
+  var logBody = $('logBody');
+  var logTools = doc.querySelector('.log-tools');
+  var clearBtn = $('clearBtn');
+
+  var LF = { warn: false, q: '' };
+
+  function applyLogFilter() {
+    if (!logBody) return;
+    var q = LF.q, warn = LF.warn;
+    var lines = logBody.children;
+    var shown = 0, total = 0;
+
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!line.classList || !line.classList.contains('log-line')) continue;
+      total++;
+      var ok = !warn || line.classList.contains('lv-WARNING') || line.classList.contains('lv-ERROR');
+      if (ok && q) ok = (line.textContent || '').toLowerCase().indexOf(q) >= 0;
+      line.classList.toggle('hide-line', !ok);
+      line.classList.toggle('hit', !!(q && ok));
+      if (ok) shown++;
+    }
+    var cnt = $('logCount');
+    if (cnt) cnt.textContent = (q || warn) ? (shown + '/' + total) : '';
+  }
+
+  var filterTimer = null;
+  function queueFilter() {
+    if (filterTimer) clearTimeout(filterTimer);
+    filterTimer = setTimeout(applyLogFilter, 100);
+  }
+
+  if (logBody && logTools) {
+    var fWrap = mk('span', 'log-filters');
+
+    var fw = mk('button', 'log-fw', 'WARN');
+    fw.type = 'button';
+    fw.id = 'logWarnOnly';
+    fw.title = '只看 WARNING / ERROR';
+    fw.setAttribute('aria-pressed', 'false');
+
+    var qEl = mk('input', 'log-search');
+    qEl.type = 'search';
+    qEl.id = 'logSearch';
+    qEl.placeholder = '搜索';
+    qEl.setAttribute('aria-label', '日志关键字搜索');
+
+    var cntEl = mk('span', 'log-count', '');
+    cntEl.id = 'logCount';
+
+    fWrap.appendChild(fw);
+    fWrap.appendChild(qEl);
+    fWrap.appendChild(cntEl);
+    if (clearBtn && clearBtn.parentNode === logTools) logTools.insertBefore(fWrap, clearBtn);
+    else logTools.appendChild(fWrap);
+
+    fw.addEventListener('click', function () {
+      LF.warn = !LF.warn;
+      body.classList.toggle('logf-warn', LF.warn);
+      fw.classList.toggle('on', LF.warn);
+      fw.setAttribute('aria-pressed', LF.warn ? 'true' : 'false');
+      applyLogFilter();
+    });
+
+    qEl.addEventListener('input', function () {
+      LF.q = String(qEl.value || '').trim().toLowerCase();
+      queueFilter();
+    });
+    qEl.addEventListener('keydown', function (e) {
+      e.stopPropagation();                    // 别让 WASD 在搜索框里开车
+      if (e.key === 'Escape') {
+        qEl.value = '';
+        LF.q = '';
+        applyLogFilter();
+        qEl.blur();
+      }
+    });
+
+    /* 新行到屏就立刻套用（不等防抖），否则「只看 WARN」时会闪一下 INFO */
+    new MutationObserver(function () { applyLogFilter(); }).observe(logBody, { childList: true });
+    applyLogFilter();
+  }
+
+  /* ==================================================================
+     ③ 省电模式
+     真正省电的三件事（只藏起来是不够的）：
+       · 曲线/仪表盘：把三个 ECharts 实例的 setOption 换成空函数 → 不再重绘
+       · 3D 车：让 WebGL 上下文丢失 → three 的 render() 直接返回，GPU 不再画
+       · 全页呼吸光晕：CSS 动画停掉
+     关掉省电时逐项恢复；图表下一帧就会用完整数据重画，不会缺一段。
+     ================================================================== */
+  var PS_KEY = 'dfy_power_save';
+  var psBtn = null;
+  var psCharts = [];
+  var glCtx = null, glCtxExt = null;
+
+  function collectCharts() {
+    if (!window.echarts || !window.echarts.getInstanceByDom) return;
+    var ids = ['teleChart', 'memGauge', 'rssiGauge'];
+    for (var i = 0; i < ids.length; i++) {
+      var host = $(ids[i]);
+      if (!host) continue;
+      var inst = null;
+      try { inst = window.echarts.getInstanceByDom(host); } catch (e) { inst = null; }
+      if (!inst) continue;
+      var known = false;
+      for (var k = 0; k < psCharts.length; k++) {
+        if (psCharts[k].inst === inst) { known = true; break; }
+      }
+      if (!known) psCharts.push({ inst: inst, orig: inst.setOption, off: false });
+    }
+  }
+
+  function patchCharts() {
+    collectCharts();
+    for (var i = 0; i < psCharts.length; i++) {
+      var c = psCharts[i];
+      if (c.off) continue;
+      c.inst.setOption = function () { };     // 只停重绘，实例与数据都还在
+      c.off = true;
+    }
+  }
+
+  function unpatchCharts() {
+    for (var i = 0; i < psCharts.length; i++) {
+      var c = psCharts[i];
+      if (!c.off) continue;
+      c.inst.setOption = c.orig;
+      c.off = false;
+      try { c.inst.resize(); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  function grabGL() {
+    var box = $('modelBox');
+    if (!box) return null;
+    var cv = box.querySelector('canvas');
+    if (!cv) return null;
+    if (cv === glCtx && glCtxExt) return glCtx;
+    glCtx = cv;
+    glCtxExt = null;
+    try {
+      var gl = cv.getContext('webgl2') || cv.getContext('webgl') || cv.getContext('experimental-webgl');
+      if (gl && gl.getExtension) glCtxExt = gl.getExtension('WEBGL_lose_context');
+    } catch (e) { glCtxExt = null; }
+    return glCtx;
+  }
+
+  function loseGL() {
+    if (!grabGL() || !glCtxExt) return;
+    try { glCtxExt.loseContext(); } catch (e) { /* 忽略 */ }
+  }
+
+  function restoreGL() {
+    if (!glCtxExt) return;
+    try { glCtxExt.restoreContext(); } catch (e) { /* 忽略 */ }
+  }
+
+  function setPowerSave(on, silent) {
+    body.classList.toggle('power-save', on);
+    if (psBtn) {
+      psBtn.classList.toggle('on', on);
+      psBtn.textContent = on ? '省电中' : '省电';
+      psBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      psBtn.title = on ? '当前：已关掉 3D 与曲线（点击恢复）' : '省电模式：关掉 3D 车与曲线，只保留数字';
+    }
+    if (on) {
+      patchCharts();
+      loseGL();
+    } else {
+      unpatchCharts();
+      restoreGL();
+      setTimeout(function () {
+        try {
+          if (!window.echarts) return;
+          ['teleChart', 'memGauge', 'rssiGauge'].forEach(function (id) {
+            var h = $(id);
+            if (!h) return;
+            var inst = window.echarts.getInstanceByDom(h);
+            if (inst) inst.resize();
+          });
+        } catch (e) { /* 忽略 */ }
+      }, 260);
+    }
+    try { localStorage.setItem(PS_KEY, on ? '1' : '0'); } catch (e) { /* 隐私模式忽略 */ }
+    if (!silent) {
+      /* 用页面内日志说明，不弹 alert */
+      try {
+        var lb = $('logBody');
+        if (lb) {
+          var line = mk('div', 'log-line lv-INFO');
+          line.innerHTML = '<span class="t">[' + hhmmss() + ']</span><span class="lv lv-INFO">INFO</span>' +
+            '<span class="m">省电模式：' + (on ? '已关闭 3D 与曲线' : '已恢复 3D 与曲线') + '</span>';
+          lb.appendChild(line);
+          lb.scrollTop = lb.scrollHeight;
+          queueFilter();
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  if (header) {
+    psBtn = mk('button', 'ps-btn', '省电');
+    psBtn.type = 'button';
+    psBtn.id = 'psBtn';
+    psBtn.title = '省电模式：关掉 3D 车与曲线，只保留数字';
+    psBtn.setAttribute('aria-pressed', 'false');
+    psBtn.addEventListener('click', function () {
+      setPowerSave(!body.classList.contains('power-save'));
+    });
+    var hdrTime = $('hdrTime');
+    if (hdrTime && hdrTime.parentNode === header) header.insertBefore(psBtn, hdrTime);
+    else header.appendChild(psBtn);
+
+    try {
+      if (localStorage.getItem(PS_KEY) === '1') setPowerSave(true, true);
+    } catch (e) { /* 忽略 */ }
+  }
+
+  /* ==================================================================
+     ④ 模型角标（sim_fields）
+     数据来源：GET /api/snapshot 的 sim_fields（后端明确列出"不是实测"的字段）。
+     每 5 秒对一次；字段在列表里 → 给对应数值挂一个淡淡的「模型」角标。
+     这样电压/距离是推算值还是传感器实测，一眼能分辨。
+     ================================================================== */
+  function ensureTag(host) {
+    var t = host.querySelector('.sim-tag');
+    if (!t) {
+      t = mk('em', 'sim-tag', '模型');
+      t.setAttribute('title', '模型推算值，不是传感器实测');
+      host.appendChild(t);
+    }
+    return t;
+  }
+
+  function markSim(on, target) {
+    if (!target) return;
+    var host = (target.closest && target.closest('.chip')) || target;
+    ensureTag(host);
+    host.classList.toggle('is-sim', !!on);
+  }
+
+  function pollSim() {
+    fetch('/api/snapshot', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d) return;
+        var sf = Array.isArray(d.sim_fields) ? d.sim_fields.map(String) : [];
+        var has = function (k) { return sf.indexOf(k) >= 0; };
+
+        markSim(has('voltage'), $('voltChip'));
+        markSim(has('distance'), $('distChip'));
+        markSim(has('latency'), $('latencyValue'));
+        markSim(has('motor_pwm'), $('pwmRollL'));
+        /* 访客卡片里角标要挂在 .v 上，别挂到 <b> 里 —— 那个 <b> 每 800ms 会被重写 */
+        var gvB = $('gcVolt'), gdB = $('gcDist');
+        markSim(has('voltage'), gvB ? gvB.parentNode : null);
+        markSim(has('distance'), gdB ? gdB.parentNode : null);
+      })
+      .catch(function () { /* 断网就保持上一次的状态，不清空 */ });
+  }
+
+  /* ==================================================================
+     ⑤ 访客极简：只留「状态 + 方向键 + 档位 + 急停」
+     判据用 body.is-guest（鉴权层已经算好的角色），不自己推断权限。
+     想回到完整仪表盘点「完整仪表盘」，回来点左下角「极简」。
+     ================================================================== */
+  var guestCard = null, guestOptOut = false;
+
+  function buildGuestCard() {
+    if (guestCard) return guestCard;
+    var dash = doc.querySelector('.dash');
+    if (!dash) return null;
+
+    guestCard = mk('section', 'panel guest-card area-guest');
+    guestCard.id = 'guestCard';
+    guestCard.innerHTML =
+      '<div class="panel-head">' +
+        '<div class="panel-title">REMOTE<small>/ 简洁遥控</small></div>' +
+        '<span class="gc-badge">访客</span>' +
+      '</div>' +
+      '<div class="gc-state"><span id="gcState">--</span><span class="gc-emo" id="gcEmo">--</span></div>' +
+      '<div class="gc-grid">' +
+        '<div class="gc-cell"><span class="k">距离</span><span class="v"><b id="gcDist">--</b><i>cm</i></span></div>' +
+        '<div class="gc-cell"><span class="k">电压</span><span class="v"><b id="gcVolt">--</b><i>V</i></span></div>' +
+        '<div class="gc-cell"><span class="k">链路</span><span class="v"><b id="gcConn">--</b></span></div>' +
+        '<div class="gc-cell"><span class="k">动作</span><span class="v"><b id="gcDrive">停止</b></span></div>' +
+      '</div>' +
+      '<div class="gc-foot"><span>按住方向键行驶，松手即停</span>' +
+        '<button class="gc-more" id="gcMore" type="button">完整仪表盘</button></div>';
+    dash.appendChild(guestCard);
+
+    try { pollSim(); } catch (e) { /* 忽略 */ }
+
+    var more = guestCard.querySelector('#gcMore');
+    if (more) {
+      more.addEventListener('click', function () {
+        guestOptOut = true;
+        body.classList.remove('guest-solo');
+        body.classList.add('guest-full');
+        showMiniFab(true);
+      });
+    }
+    return guestCard;
+  }
+
+  function showMiniFab(on) {
+    var f = $('miniFab');
+    if (!f && on) {
+      f = mk('button', 'mini-fab', '极简');
+      f.id = 'miniFab';
+      f.type = 'button';
+      f.title = '回到极简遥控界面';
+      f.addEventListener('click', function () {
+        guestOptOut = false;
+        body.classList.remove('guest-full');
+        body.classList.add('guest-solo');
+        showMiniFab(false);
+      });
+      doc.body.appendChild(f);
+    }
+    if (f) f.hidden = !on;
+  }
+
+  function fillGuestCard() {
+    if (!guestCard || !body.classList.contains('guest-solo')) return;
+    var s = $('statusValue'), e = $('emoCn'), d = $('distChip'), v = $('voltChip'), dr = $('driveBadge');
+
+    var gcState = $('gcState');
+    if (gcState && s) gcState.textContent = String(s.textContent || '--').trim();
+
+    var gcEmo = $('gcEmo');
+    if (gcEmo && e) gcEmo.textContent = String(e.textContent || '--').trim();
+
+    var gcDist = $('gcDist');
+    if (gcDist && d) gcDist.textContent = String(d.textContent || '--').trim();
+
+    var gcVolt = $('gcVolt');
+    if (gcVolt && v) gcVolt.textContent = String(v.textContent || '--').trim();
+
+    var gcDrive = $('gcDrive');
+    if (gcDrive && dr) gcDrive.textContent = String(dr.textContent || '停止').trim();
+
+    var gcConn = $('gcConn');
+    if (gcConn && connBox) {
+      var st = connBox.getAttribute('data-state');
+      gcConn.textContent = st === 'connected' ? '在线' : (st === 'connecting' ? '连接中' : '离线');
+      gcConn.className = st === 'connected' ? 'ok' : (st === 'connecting' ? 'warn' : 'bad');
+    }
+
+    /* 状态大字跟着情绪走色，和主面板保持一致 */
+    if (gcState && s) gcState.style.color = s.style.color || '#eaf6ff';
+  }
+
+  function syncGuest() {
+    var guest = body.classList.contains('is-guest');
+    if (guest && !guestOptOut && !body.classList.contains('guest-solo') && !body.classList.contains('guest-full')) {
+      buildGuestCard();
+      body.classList.add('guest-solo');
+    }
+    if (!guest) {
+      if (body.classList.contains('guest-solo')) body.classList.remove('guest-solo');
+      if (body.classList.contains('guest-full')) body.classList.remove('guest-full');
+      showMiniFab(false);
+    }
+  }
+
+  if (body) {
+    new MutationObserver(syncGuest).observe(body, { attributes: true, attributeFilter: ['class'] });
+    syncGuest();
+  }
+
+  /* 给「转向」滑条那一行打个标记：条形遥控（横屏掌机 / 访客极简）里只保留速度 */
+  (function () {
+    var turn = $('ctlTurn');
+    var row = turn && turn.closest ? turn.closest('.ctl-row') : null;
+    if (row) row.classList.add('ctl-turnrow');
+    var warn = $('ctlWarn');
+    if (warn && warn.parentNode) warn.parentNode.classList.add('has-warn');
+  })();
+
+  /* ==================================================================
+     ⑥ 掌机模式：把 #ctlDock 的「折叠态」强行展开
+     矮横屏里自适应层会加 dock-collapsed，折叠态会把面板压成一个头，
+     但掌机模式需要它整条横在底部。这里只删这个类，不改样式。
+     ================================================================== */
+  var mqPad = window.matchMedia ? window.matchMedia('(orientation:landscape) and (max-height:560px)') : null;
+
+  function padActive() {
+    return (mqPad && mqPad.matches) || body.classList.contains('guest-solo');
+  }
+
+  function stripCollapsed() {
+    if (!padActive()) return;
+    var dock = $('ctlDock');
+    if (dock && dock.classList.contains('dock-collapsed')) dock.classList.remove('dock-collapsed');
+  }
+
+  function watchDock() {
+    var dock = $('ctlDock');
+    if (!dock || dock.getAttribute('data-ops') === '1') return;
+    dock.setAttribute('data-ops', '1');
+    new MutationObserver(stripCollapsed).observe(dock, { attributes: true, attributeFilter: ['class'] });
+    stripCollapsed();
+  }
+
+  /* ==================================================================
+     启动
+     ================================================================== */
+  buildNetBar();
+  setInterval(tickNet, 700);
+  tickNet();
+
+  setInterval(function () {
+    fillGuestCard();
+    if (body.classList.contains('power-save')) {
+      patchCharts();       // ECharts 可能比本脚本晚到（CDN 慢），这里补一次
+      loseGL();            // 3D 也是异步 boot 的，同理
+    }
+    stripCollapsed();
+  }, 800);
+
+  pollSim();
+  setInterval(pollSim, 5000);
+
+  if (mqPad && mqPad.addEventListener) mqPad.addEventListener('change', stripCollapsed);
+  window.addEventListener('resize', function () { setTimeout(watchDock, 150); });
+  window.addEventListener('orientationchange', function () { setTimeout(watchDock, 320); });
+
+  if (doc.readyState === 'loading') {
+    doc.addEventListener('DOMContentLoaded', watchDock);
+  } else {
+    watchDock();
+  }
 })();
 </script>
 

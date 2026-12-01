@@ -317,7 +317,6 @@ class Simulator:
                 self._next_state_change = random.uniform(7.0, 18.0)
                 self.status = random.choice(self.STATUS_POOL)
                 self.emotion = self._emotion_for(self.status)
-                log.info("状态切换 → %s / %s", self.status, self.emotion)
             self.pwm_l.target = 0.0
             self.pwm_r.target = 0.0
 
@@ -802,6 +801,7 @@ class PowerModel:
 
 POWER = PowerModel()
 _LAST_UPTIME = {}          # 用来自查"设备有没有偷偷重启"
+_LAST_STATUS = {}          # 上一次真实状态：用于记录"什么时候唤醒的"
 
 
 def build_frame(logs):
@@ -885,6 +885,18 @@ def build_frame(logs):
     if frame["drive"] != "stop" and frame.get("status") in ("Standby", "Idle", "Unknown"):
         frame["status"] = "Run"
         frame["emotion"] = "happy"
+    # 设备状态变化才记一行（带回时间戳）。
+    # 以前的状态日志是"模拟器"随机打的，真机连上后那些 Listening 全是假的，
+    # 想查"什么时候唤醒的"根本查不到 —— 2026-12-01 改成记录真实帧的状态。
+    _prev_status = _LAST_STATUS.get("v")
+    if frame.get("status") != _prev_status:
+        _LAST_STATUS["v"] = frame.get("status")
+        if frame["mode"] == "sim":
+            log.info("状态 → %s（模拟）", frame.get("status"))
+        elif frame.get("status") == "Listening":
+            log.info("【唤醒】设备开始聆听（%s，rssi=%s）", frame["mode"], frame.get("wifi_rssi"))
+        else:
+            log.info("状态 → %s（%s）", frame.get("status"), frame["mode"])
     frame.update({
         "type": "data",
         "ts": round(now, 3),

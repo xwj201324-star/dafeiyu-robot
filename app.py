@@ -1097,8 +1097,9 @@ _OWNER_ONLY = {"/api/kick", "/api/sessions",
                "/api/record", "/api/record/start", "/api/record/stop",
                "/api/replay", "/api/replay/stop",
                "/api/brownouts",
-               # 语音唤醒授权 =「这段时间允许别人叫醒它」，只有主人能给
-               "/api/wake", "/api/wake/now"}
+               # 语音唤醒授权 =「这段时间允许别人叫醒它」，只有主人能给；
+               # standby = 让它闭嘴回待机，同理
+               "/api/wake", "/api/wake/now", "/api/standby"}
 _LOCAL_IPS = {"127.0.0.1", "::1"}
 
 # 密码的持久化位置：auth.json（放在项目根，**已在 .gitignore 里**，绝不进版本库）
@@ -1366,8 +1367,14 @@ def _wake_payload(enabled: bool, timeout: int | None = None) -> dict:
             "timeout": WAKE_GRANT if timeout is None else max(30, int(timeout))}
 
 
-async def _wake_send(payload: dict) -> bool:
-    """把命令送到板子。True = 发出去了，**不代表板子照做了**"""
+async def _board_send(payload: dict) -> bool:
+    """把一条命令送到板子（串口优先，否则 WiFi）。True = 发出去了，**不代表板子照做了**
+
+    WiFi 那条路的路径由 payload["type"] 决定：
+        {"type":"wake", ...}      → /api/wake?...
+        {"type":"standby"}        → /api/standby
+    所以固件那边加命令，只要认 type 就行，PC 端不用再加分支。
+    """
     WAKE["error"] = ""
     if not wake_online():
         WAKE["error"] = "板子没在线：串口没连、WiFi 也读不到它（先把板子通电/插上 USB）"
@@ -1375,10 +1382,9 @@ async def _wake_send(payload: dict) -> bool:
     if SERIAL.send_line(json.dumps(payload, ensure_ascii=False)):
         return True
     if DEVICE_HOST:
-        if payload.get("now"):
-            path = "/api/wake?now=1"
-        else:
-            path = "/api/wake?enabled=%d&timeout=%d" % (payload.get("enabled", 0), payload.get("timeout", 1200))
+        kind = str(payload.get("type") or "")
+        qs = "&".join("%s=%s" % (k, v) for k, v in payload.items() if k != "type")
+        path = ("/api/%s?%s" % (kind, qs)) if qs else ("/api/%s" % kind)
         try:
             resp = await asyncio.to_thread(device_get, path, 2.0)
             # 别用 '"ok":true' 这种字符串匹配：设备返回 {"ok": true}（带空格）时就误判成失败
@@ -1400,7 +1406,7 @@ async def wake_apply(enabled: bool, by: str = "", quiet: bool = False,
     else:
         timeout = WAKE_GRANT
     t0 = time.time()
-    sent = await _wake_send(_wake_payload(enabled, timeout))
+    sent = await _board_send(_wake_payload(enabled, timeout))
     confirmed = False
     if sent:
         for _ in range(8):                       # 最多等 2 秒回执（板子 0.5 秒一帧）
@@ -1438,7 +1444,7 @@ async def wake_apply(enabled: bool, by: str = "", quiet: bool = False,
 async def wake_now(by: str = "") -> dict:
     """手动叫醒一次：不用先开总开关，也不改变授权状态"""
     prev = LAST_FRAME.get("status")
-    sent = await _wake_send({"type": "wake", "now": 1})
+    sent = await _board_send({"type": "wake", "now": 1})
     woke = False
     if sent:
         for _ in range(10):                      # 最多等 2.5 秒看它有没有真进入聆听
@@ -1452,6 +1458,39 @@ async def wake_now(by: str = "") -> dict:
     log.info("手动叫醒一次（%s）→ %s", by or "主人",
              "已进入聆听" if woke else ("已下发但没看到状态变化" if sent else "板子没在线"))
     return {"ok": bool(sent), "sent": sent, "woke": woke,
+            "error": "" if sent else WAKE["error"], "wake": wake_public()}
+
+
+# 板子回到这两个状态就算"睡下了"。Listening=在听、Thinking=在想、Speaking=在说，
+# 这三种都属于"它还醒着"，不算待机。
+STANDBY_STATES = ("Idle", "Standby")
+
+
+async def device_standby(by: str = "") -> dict:
+    """一键待机：立刻结束聆听/思考/说话，回到待机。
+
+    为什么需要它：手动「叫醒一次」之后，本来只能等它自己超时、或者走过去按键、
+    或者再喊一声让它结束 —— 尤其它正在跟别人说话时，你根本插不上嘴。
+    这个按钮就是"闭嘴、回去睡觉"，**不影响唤醒授权状态**（授权还在，还能再叫醒）。
+    """
+    prev = LAST_FRAME.get("status")
+    sent = await _board_send({"type": "standby"})
+    asleep = False
+    if sent:
+        for _ in range(10):                      # 最多等 2.5 秒看它有没有真的回待机
+            await asyncio.sleep(0.25)
+            st = LAST_FRAME.get("status")
+            if st in STANDBY_STATES and st != prev:
+                asleep = True
+                break
+            if st in STANDBY_STATES and prev in STANDBY_STATES:
+                asleep = True                    # 本来就在待机，命令生效即可
+                break
+    if not sent and not WAKE["error"]:
+        WAKE["error"] = "板子没在线：串口没连、WiFi 也没找到它"
+    log.info("一键待机（%s）→ %s", by or "主人",
+             "已回待机" if asleep else ("已下发但没看到状态变化" if sent else "板子没在线"))
+    return {"ok": bool(sent), "sent": sent, "asleep": asleep,
             "error": "" if sent else WAKE["error"], "wake": wake_public()}
 
 
@@ -1504,6 +1543,14 @@ async def wake_now_api(request: Request):
     if getattr(request.state, "role", "none") != "owner":
         return JSONResponse({"ok": False, "error": "只有主人能叫醒"}, status_code=403)
     return await wake_now(_client_ip(request))
+
+
+@app.post("/api/standby")
+async def standby_api(request: Request):
+    """一键待机：立刻结束聆听/说话回待机。**不改唤醒授权状态**"""
+    if getattr(request.state, "role", "none") != "owner":
+        return JSONResponse({"ok": False, "error": "只有主人能叫它待机"}, status_code=403)
+    return await device_standby(_client_ip(request))
 
 
 class ControlIn(BaseModel):

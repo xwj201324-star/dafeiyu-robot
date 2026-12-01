@@ -74,6 +74,12 @@ def main():
     check("叫醒命令发出去了", r.get("ok") is True, "sent=%s err=%s" % (r.get("sent"), r.get("error")))
     check("设备状态确实进入 Listening", r.get("woke") is True, "woke=%s" % r.get("woke"))
 
+    print("== 2b. 一键待机（叫醒之后不用走过去按键）==")
+    r = call(BACKEND + "/api/standby", {})
+    check("待机命令发出去了", r.get("ok") is True, "sent=%s err=%s" % (r.get("sent"), r.get("error")))
+    check("设备确实回到待机", r.get("asleep") is True, "asleep=%s" % r.get("asleep"))
+    check("待机不影响授权状态", r["wake"]["enabled"] is True, r["wake"]["enabled"])
+
     print("== 3. 授权到期，后端自动收回 ==")
     ok, took = wait_for(lambda: call(BACKEND + "/api/wake").get("enabled") is False, grant + 12)
     check("到期后自动变成「未授权」", ok, "等了 %.1f 秒" % took)

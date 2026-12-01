@@ -84,6 +84,13 @@ class Handler(BaseHTTPRequestHandler):
                     "pwm_r": 0,
                 })
             return
+        if u.path == "/api/standby":
+            with LOCK:
+                # 真固件这里要做的是"中止当前聆听/说话并回 Idle"，替身只需要表现出状态变化
+                STATE["status"] = "Idle"
+                STATE["listening_until"] = 0.0
+                self._send({"ok": True})
+            return
         if u.path == "/api/wake":
             with LOCK:
                 if q.get("now"):

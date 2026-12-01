@@ -49,10 +49,12 @@ SERIAL_FRESH = 2.0
 LOG_KEEP = 300
 WARN_DISTANCE = 20.0          # 小于这个距离就发告警
 CONTROL_SPEED = 75            # 遥控速度百分比：实测这套电源 80% 稳、100% 会掉电复位
-TURN_SPEED = 45               # 转向单独限速（相对前进速度的百分比）
+TURN_SPEED = 45               # 转向的**绝对**占空比（不乘前进速度）
 # ↑ 为什么转向要单独限速：原地转是"轮子横擦地面"，扭矩一超过橡胶的抓地极限就打滑，
 #   表现是车不转、只有轮子在空转，然后突然咬住甩一下。降扭矩比加摩擦便宜得多。
-#   这个值可以在控制台的遥控面板上直接调，调到不打滑为止。
+# ↑ 为什么是绝对值：原地转需要的是"绝对扭矩门槛"，跟前进快慢无关。曾写成相对比例，
+#   把前进调到 45% 时转向只剩 20%，直接转不动（2026-12-01 踩过）。
+#   这个值可以在控制台的遥控面板上直接调，调到不打滑、又能转得动为止。
 SPEED_MAX_SAFE = 80           # 超过这个值就提示用户可能掉电
 # 软启动：本来想用「多条指令模拟斜坡」，但实测会在 120ms 内连续三次重启 MCPWM 定时器，
 # 反而更容易把板子搞挂（2026-11-30 20:05 设备整机失联，需断电重启）。
@@ -1110,9 +1112,12 @@ async def _send_steps(action: str, speed: int):
 
 async def apply_control(action: str, speed: int, source: str = "remote"):
     """真正下发一条遥控指令（串口优先，否则走 WiFi）。/api/control 和 /api/chat 共用。"""
-    # 转向单独限速：原地转是"横擦地面"，扭矩一大就打滑（车主不动、轮子空转）
+    # 转向用**绝对**占空比，不乘前进速度。
+    # 踩过的坑（2026-12-01）：一开始写成"相对前进速度的比例"，结果把前进调到 45% 时
+    # 转向只剩 20%，扭矩不够克服原地转的静摩擦 → 车完全不动，看着像指令被切断。
+    # 原地转需要的扭矩是"绝对的门槛值"，跟前进快慢无关，所以这里必须给绝对值。
     if action in ("left", "right"):
-        speed = max(1, round(speed * TURN_SPEED / 100.0))
+        speed = max(10, min(100, TURN_SPEED))
     with REC.lock:
         if REC.recording and source != "replay":
             REC.events.append({"t": round(time.time(), 3), "action": action, "speed": speed})

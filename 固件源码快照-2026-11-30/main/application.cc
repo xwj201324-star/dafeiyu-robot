@@ -943,17 +943,25 @@ void Application::HandleWakeWordDetectedEvent() {
     // ★ 语音唤醒授权闸门（固件 V1.1）：没授权就当作没听见 ——
     //   不建会话、不出声、不动状态，外面看就是"没醒过"。
     //
-    //   为什么必须拦在这里、而不是音频回调里：
-    //   探测器命中后**自己会停**，要有人把它重新开起来（下面这行）。
-    //   在音频回调里直接丢弃的话，AFE 就再也不会报唤醒词了，
-    //   表现是"关一次以后永远喊不醒"，而且极难查。
+    //   ★★ 这里**绝对不能**碰 AFE（2026-12-01 血的教训，抓串口抓出来的）：
+    //   一开始我在这里调了 audio_service_.EnableWakeWordDetection(true)，
+    //   想着"探测器命中后会自停，得重新开起来"。结果：
+    //       AFE: Ringbuffer of AFE(FEED) is full ...（50 秒刷屏）
+    //       task_wdt: Task watchdog got triggered. CPU 0: audio_afe
+    //   —— feed 那一路有人写、fetch 那一路没人读，环形缓冲撑爆，audio_afe
+    //   卡死触发看门狗复位。表现就是"喊一声板子重启"，很容易误判成掉电。
     //
-    //   为什么不在授权关闭时 disable_wakenet()：
-    //   状态机回 Idle 那一段会无条件 EnableWakeWordDetection(true)，
-    //   自己 disable 会跟它打架，出现"关了又自己开"的幽灵状态。
+    //   原因是 EnableWakeWordDetection(true) 只有在"语音处理那套流程已经拉起来"
+    //   的上下文里才安全（本地指令词那条路径就是这么用的，它紧跟着会走完整流程）。
+    //   "命中后直接丢弃"这个新路径没有那套上下文，重开只会把 AFE 拆坏。
+    //
+    //   最终设计：**这里什么都不做，直接返回**。
+    //   探测器命中后自己停掉是没关系的 —— 反正此刻没授权，本来也不该醒。
+    //   等主人在网页上打开授权时，serial_bridge.cc 的 DfyWakeSet(true) 会走一次
+    //   「连接中 → 待机」，用固件自己那套顺序把探测器重新武装起来。
+    //   这样"被拦下的误唤醒"零副作用（屏幕都不闪），"授权打开"才动一次。
     if (!DfyWakeEnabled()) {
         pending_local_cmd_.clear();      // 未授权的指令词别留到下一次
-        audio_service_.EnableWakeWordDetection(true);
         // 用 INFO 而不是 DEBUG：这是"被拦下的误唤醒"，属于要能事后查的事件
         // （谁叫的不知道，但至少能看到它被拦了、什么时候被拦的）
         ESP_LOGI(TAG, "wake word ignored (not authorized)");

@@ -51,6 +51,30 @@ void DfyWakeSet(bool enabled, int timeout_s) {
     portEXIT_CRITICAL(&s_wake_mux);
     ESP_LOGI(TAG, "wake gate -> %s%s", enabled ? "ON" : "OFF",
              enabled ? "" : " (谁都叫不醒)");
+
+    // ★ 授权打开时，把唤醒词探测器重新武装一次。
+    //
+    //   为什么必须在这里做：唤醒词命中后探测器会**自己停**。未授权时我们在
+    //   application.cc 里把事件丢掉了，没有人把它重新开起来，于是它就一直停着
+    //   —— 这没关系（反正没授权），但**授权一打开就必须马上能用**。
+    //
+    //   为什么用「连接中 → 待机」这一格，而不是直接调 EnableWakeWordDetection(true)：
+    //   2026-12-01 抓串口实测，直接调会把 AFE 搞坏 ——
+    //       AFE: Ringbuffer of AFE(FEED) is full ...（刷屏 50 秒）
+    //       task_wdt: Task watchdog got triggered. CPU 0: audio_afe
+    //   最终看门狗复位（表现像"喊一声板子就重启"）。
+    //   而「Idle」这一格是固件每次对话结束后都会走的路径，里面自带
+    //   EnableVoiceProcessing(false) + EnableWakeWordDetection(true) 的正确顺序。
+    //   代价是屏幕闪一下"连接中"，正好当作"授权已开、它上线了"的反馈。
+    if (enabled) {
+        Application::GetInstance().Schedule([]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateIdle) {
+                app.SetDeviceState(kDeviceStateConnecting);
+                app.SetDeviceState(kDeviceStateIdle);
+            }
+        });
+    }
 }
 
 bool DfyWakeEnabled() {

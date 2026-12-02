@@ -43,6 +43,8 @@ header b{font-size:19px;letter-spacing:2px}
 pre{margin:14px 0 0;padding:10px;border-radius:10px;background:#0d1727;border:1px solid #16273f;
     font-size:11px;line-height:1.55;color:#7f9ec4;white-space:pre-wrap;word-break:break-all}
 .warn{color:#ffb4a2}
+.tip{font-size:11px;color:#5f7a9c;margin:6px 2px 12px}
+.tip.bad{color:#ff9aa8}
 </style></head><body>
 <header><b>大肥鱼</b><span id="st"><i class="dot"></i>连接中…</span></header>
 
@@ -54,24 +56,45 @@ pre{margin:14px 0 0;padding:10px;border-radius:10px;background:#0d1727;border:1p
   <button class="dn" data-a="backward">▼</button>
 </div>
 
-<div class="row">速度<input id="sp" type="range" min="20" max="80" step="5" value="60"><span id="spv">60</span></div>
+<div class="row">速度<input id="sp" type="range" min="20" max="100" step="5" value="75"><span id="spv">75</span></div>
+<div class="row">转向<input id="tn" type="range" min="20" max="100" step="5" value="45"><span id="tnv">45</span></div>
 <div class="row">音量<input id="vol" type="range" min="0" max="100" step="5" value="50"><span id="volv">--</span></div>
+<div class="tip" id="tip">和控制台一致：单次 5 秒 · 超过 80% 有掉电风险</div>
 
 <button class="ghost" id="sb">让它回待机</button>
 <pre id="info">读取中…</pre>
 
 <script>
 var sp = document.getElementById('sp'), spv = document.getElementById('spv');
+var tn = document.getElementById('tn'), tnv = document.getElementById('tnv');
+var tip = document.getElementById('tip');
 var vol = document.getElementById('vol'), volv = document.getElementById('volv');
 var st = document.getElementById('st'), info = document.getElementById('info');
 var holding = false, cur = '', tick = 0;
+
+/* 和控制台一致的规则：转向用**自己那条滑条**的绝对值，不跟速度走。
+   为什么转向要单独一条：原地转需要的扭矩是"绝对门槛"，跟着前进速度缩放时，
+   速度调低后转向只剩百分之十几，扭矩不够就完全不动（11-30 踩过这个坑）。
+   超过 80% 提示掉电风险（和控制台的 SPEED_MAX_SAFE 一致）。*/
+var MAX_SAFE = 80;
+function paintSafe() {
+  spv.textContent = sp.value;
+  tnv.textContent = tn.value;
+  var bad = (+sp.value > MAX_SAFE) || (+tn.value > MAX_SAFE);
+  tip.className = 'tip' + (bad ? ' bad' : '');
+  tip.textContent = bad
+    ? '⚠ 超过 ' + MAX_SAFE + '% 时电流过大，板子可能掉电重启'
+    : '和控制台一致：单次 5 秒 · 超过 80% 有掉电风险';
+}
 
 function api(path, opt) {
   return fetch(path, opt || {cache: 'no-store'}).then(function (r) { return r.json(); });
 }
 function send(action) {
+  var isTurn = (action === 'left' || action === 'right');
+  var speed = isTurn ? tn.value : sp.value;
   cur = action;
-  return api('/api/control?action=' + action + '&speed=' + sp.value + '&seconds=5');
+  return api('/api/control?action=' + action + '&speed=' + speed + '&seconds=5');
 }
 function stopNow() {
   holding = false; cur = '';
@@ -95,7 +118,9 @@ document.querySelectorAll('.pad button').forEach(function (b) {
 window.addEventListener('blur', function () { if (holding) stopNow(); });
 document.addEventListener('visibilitychange', function () { if (document.hidden && holding) stopNow(); });
 
-sp.oninput = function () { spv.textContent = sp.value; };
+sp.oninput = function () { spv.textContent = sp.value; paintSafe(); };
+tn.oninput = function () { tnv.textContent = tn.value; paintSafe(); };
+paintSafe();
 vol.onchange = function () {
   volv.textContent = '…';
   api('/api/volume?value=' + vol.value).then(function (r) {

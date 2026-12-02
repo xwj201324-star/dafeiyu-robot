@@ -4814,8 +4814,17 @@
     if (turnSlider) body.turn = parseInt(turnSlider.value, 10) || 45;
     postJSON('/api/speed', body)
       .then(function (r) { return r.json(); })
-      .then(function (d) { lastCmd = '速度 ' + d.speed + '% / 转向 ' + d.turn + '%'; refreshDiag(); })
-      .catch(function () {});
+      .then(function (d) {
+        if (!d || d.ok === false) {
+          // 以前这里是空的 catch：会话过期/403 时滑条照样动，但什么都没保存，
+          // 看起来就是"滑条是假的"（2026-12-02 真实困惑）。失败必须说出来。
+          lastCmd = '保存速度失败：' + ((d && d.error) || '后端没接受');
+        } else {
+          lastCmd = '速度 ' + d.speed + '% / 转向 ' + d.turn + '%';
+        }
+        refreshDiag();
+      })
+      .catch(function () { lastCmd = '保存速度失败（网络或登录状态问题，刷新页面重试）'; refreshDiag(); });
   }
 
   /* 转向限速：拖动实时显示，松手才落库 */

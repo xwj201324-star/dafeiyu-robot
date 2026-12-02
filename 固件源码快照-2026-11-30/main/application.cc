@@ -1171,6 +1171,22 @@ void Application::HandleStateChangedEvent() {
             // Do nothing
             break;
     }
+
+    // ★ 待机锁存（2026-12-02）：按过"一键待机"之后，只要状态机又往
+    //   Listening / Speaking 里钻，就在这里当场踢回 Idle。
+    //   为什么放在状态变化回调里：设备打断语音后会**自动**回到聆听，定时器压不住、
+    //   压多了又会把刚唤醒的会话摁死（前两版都栽在这）。用锁存 + 事件级拦截，
+    //   "睡就一直睡、喊就立刻醒"这两件事才不打架。
+    if (DfyIsForceIdle()) {
+        if (new_state == kDeviceStateListening) {
+            ESP_LOGI(TAG, "待机锁生效：把聆听踢回待机");
+            Schedule([this]() { StopListening(); });
+        } else if (new_state == kDeviceStateSpeaking) {
+            ESP_LOGI(TAG, "待机锁生效：把说话打断");
+            AbortSpeaking(kAbortReasonNone);
+            Schedule([this]() { SetDeviceState(kDeviceStateIdle); });
+        }
+    }
 }
 
 void Application::ShowStartupWakeWordHint() {

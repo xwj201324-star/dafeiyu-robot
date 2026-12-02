@@ -163,28 +163,29 @@ void DfyWakeInvokeNow() {
 //   所以按了待机 → 声音停了 → 它立刻又开始听。用户的原话："他只是停止说话了"。
 //   做法：立刻压一次回 Idle，然后用一次性定时器再补压 2 次（700ms/1400ms），
 //   把协议那个"自动进聆听"盖过去。定时器回调里只调用 Schedule，不在定时器任务里干活。
-static esp_timer_handle_t s_standby_timer = nullptr;
-// 待机补压还没做完时，如果来了唤醒，必须立刻作废（否则会把刚起来的会话又摁回待机，
-// 表现就是"按过待机以后就喊不醒了"——2026-12-02 用户现场踩到）。
-static volatile bool s_standby_pending = false;
-
-static void DfyStandbyPass(int remaining);
+// 「一键待机」= 一个**锁存标志**，不是定时器（2026-12-02 第三版，前两版都错在这）：
+//
+//   前两版的错法：
+//   ① 只压一次 → 设备打断语音后会自动回聆听，压不住；
+//   ② 定时补压 3 次 → 用户在这 1.4 秒里喊它，补压把刚起来的会话摁回去，看起来"喊不醒"。
+//
+//   真正对的做法：设一个"保持待机"的锁存位，谁把它弄醒（唤醒词 / 叫醒一次）就清掉。
+//   期间只要状态机又进到 Listening/Speaking，就在状态变化的回调里当场踢回去。
+//   这样：按了待机 → 一直睡；喊它 → 立刻醒（因为唤醒第一件事就是清这个锁）。
+static volatile bool s_force_idle = false;
 
 void DfyCancelStandby() {
-    if (s_standby_pending) {
-        s_standby_pending = false;
-        ESP_LOGI(TAG, "standby 补压已取消（因为来了唤醒）");
+    if (s_force_idle) {
+        s_force_idle = false;
+        ESP_LOGI(TAG, "待机锁已解除（来了唤醒）");
     }
 }
 
-static void StandbyTimerCb(void*) {
-    Application::GetInstance().Schedule([]() { DfyStandbyPass(1); });
+bool DfyIsForceIdle() {
+    return s_force_idle;
 }
 
-static void DfyStandbyPass(int remaining) {
-    if (!s_standby_pending) {
-        return;                       // 已被唤醒取消，别再摁
-    }
+static void DfyKickIdle() {
     auto& app = Application::GetInstance();
     auto st = app.GetDeviceState();
     if (st == kDeviceStateSpeaking) {
@@ -195,27 +196,12 @@ static void DfyStandbyPass(int remaining) {
     if (app.GetDeviceState() != kDeviceStateIdle) {
         app.SetDeviceState(kDeviceStateIdle);
     }
-    if (remaining > 0) {
-        if (s_standby_timer == nullptr) {
-            esp_timer_create_args_t args = {};
-            args.callback = StandbyTimerCb;
-            args.name = "dfy_standby";
-            if (esp_timer_create(&args, &s_standby_timer) != ESP_OK) {
-                s_standby_pending = false;
-                return;
-            }
-        }
-        esp_timer_stop(s_standby_timer);
-        esp_timer_start_once(s_standby_timer, 700 * 1000);   // 700ms
-    } else {
-        s_standby_pending = false;
-    }
 }
 
 void DfyStandbyNow() {
-    ESP_LOGI(TAG, "remote standby");
-    s_standby_pending = true;
-    Application::GetInstance().Schedule([]() { DfyStandbyPass(2); });
+    ESP_LOGI(TAG, "remote standby（锁存）");
+    s_force_idle = true;
+    Application::GetInstance().Schedule([]() { DfyKickIdle(); });
 }
 
 // ---------------------------------------------------------------- 音量

@@ -36,6 +36,9 @@ header b{font-size:19px;letter-spacing:2px}
 .pad .up{grid-area:1/2}.pad .lf{grid-area:2/1}.pad .st{grid-area:2/2}.pad .rt{grid-area:2/3}.pad .dn{grid-area:3/2}
 .pad .st{background:#3a1220;border-color:#7a2036;color:#ff9aa8;font-size:17px}
 .pad .st:active{background:#5a1830;color:#fff}
+.estop{width:100%;padding:16px;margin-bottom:14px;border-radius:14px;border:1px solid #7a2036;
+       background:#3a1220;color:#ff9aa8;font-size:18px;font-weight:700;letter-spacing:2px}
+.estop:active{background:#5a1830;color:#fff;border-color:#ff6b6b}
 .row{display:flex;align-items:center;gap:10px;margin:10px 0;font-size:13px;color:#8fa8c8}
 .row input{flex:1;accent-color:#2ee6a0;height:28px}
 .row span{min-width:26px;text-align:right;color:#cfe4ff;font-variant-numeric:tabular-nums}
@@ -55,6 +58,8 @@ pre{margin:14px 0 0;padding:10px;border-radius:10px;background:#0d1727;border:1p
   <button class="rt" data-a="right">▶</button>
   <button class="dn" data-a="backward">▼</button>
 </div>
+
+<button class="estop" id="es">急停 STOP</button>
 
 <div class="row">速度<input id="sp" type="range" min="20" max="100" step="5" value="75"><span id="spv">75</span></div>
 <div class="row">转向<input id="tn" type="range" min="20" max="100" step="5" value="45"><span id="tnv">45</span></div>
@@ -98,23 +103,38 @@ function send(action) {
 }
 function stopNow() {
   holding = false; cur = '';
+  stopHoldTimer();
   document.querySelectorAll('.pad button').forEach(function (b) { b.classList.remove('on'); });
   return api('/api/control?action=stop&speed=0&seconds=1');
 }
 
-/* ── 按住走、松手停 ────────────────────────────────────────────
-   手指一离开就发 stop；另外 pointercancel / 页面切后台 / 失焦都补一发，
-   手机滑出去了不能让它一直跑。*/
+/* ── 按住走、松手停（不限时长）──────────────────────────────────
+   [2026-12-02] 原来只在按下时发一条 seconds=5 的指令，按住超过 5 秒就自己停，
+   用起来"走一会儿断一下"。现在改成**按住每 1.5 秒续发**，按住就一直走、松手才停。
+   为什么不干脆把固件的时长上限删掉：**那个上限是最后一道保险** ——
+   手机断网、浏览器崩、手指滑走了，续发一停，最后那条指令最多再跑 5 秒就自动停。
+   删掉它就变成"页面一死，车一直跑"，比"走一会儿断一下"危险得多。 */
+var holdTimer = null;
+function startHold(a) {
+  stopHoldTimer();
+  cur = a;
+  send(a).catch(offline);
+  holdTimer = setInterval(function () { if (cur === a) send(a).catch(offline); }, 1500);
+}
+function stopHoldTimer() {
+  if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+}
 document.querySelectorAll('.pad button').forEach(function (b) {
   var a = b.dataset.a;
   if (a === 'stop') { b.onclick = function () { stopNow(); }; return; }
   b.addEventListener('pointerdown', function (e) {
-    e.preventDefault(); b.classList.add('on'); holding = true; send(a).catch(offline);
+    e.preventDefault(); b.classList.add('on'); holding = true; startHold(a);
   });
   b.addEventListener('pointerup', function () { if (a !== 'stop') stopNow(); });
   b.addEventListener('pointerleave', function () { if (holding) stopNow(); });
   b.addEventListener('pointercancel', function () { stopNow(); });
 });
+document.getElementById('es').onclick = function () { stopNow(); };
 window.addEventListener('blur', function () { if (holding) stopNow(); });
 document.addEventListener('visibilitychange', function () { if (document.hidden && holding) stopNow(); });
 

@@ -3949,10 +3949,14 @@
   }
 
   /* [联调补丁 3] 按住不放时每 2 秒续发一次（固件单次动作上限 5 秒，松开才停）
-     [安全补丁] 加三重兜底：最长 20 秒强制停、窗口失焦停、页面隐藏停。
-     没有这三条，一旦 pointerup 丢失（比如松手时鼠标移出窗口），
-     定时器会一直续发，车就会自己乱跑。 */
-  const HOLD_MAX_MS = 20000;
+     [2026-12-02] **去掉 20 秒硬上限**：用户实测"长按走一会儿自己停"，体验很差 ——
+     要的是真正的遥控手感（按住就走）。
+     安全仍然有三层，不靠那个超时：
+       ① 松手/失焦/页面隐藏 → 立刻 stop（下面三处监听都在）
+       ② 急停按钮 / 空格键 → 立刻 stop
+       ③ 就算前两条全失效，固件单次动作只跑 5 秒，续发一断就自己停
+     所以"上限"其实是第三层在兜，不需要再叠一个 20 秒的人为限制。 */
+  const HOLD_MAX_MS = 0;   // 0 = 不限时
 
   function stopHoldRepeat() {
     if (state.holdTimer) {
@@ -3971,14 +3975,16 @@
     state.holdTimer = setInterval(function () {
       if (state.pressAction === action) sendControl(action);
     }, 2000);
-    state.holdDeadline = setTimeout(function () {
-      if (state.pressAction) {
-        state.pressAction = null;
-        stopHoldRepeat();
-        sendControl('stop');
-        showToast('按住超时，已自动停', true);
-      }
-    }, HOLD_MAX_MS);
+    if (HOLD_MAX_MS > 0) {
+      state.holdDeadline = setTimeout(function () {
+        if (state.pressAction) {
+          state.pressAction = null;
+          stopHoldRepeat();
+          sendControl('stop');
+          showToast('按住超时，已自动停', true);
+        }
+      }, HOLD_MAX_MS);
+    }
   }
 
   function pressAction(btn) {
@@ -4900,10 +4906,8 @@
     clearHold();
     holdAction = action;
     send(action);
+    // [2026-12-02] 同上一处：去掉 20 秒硬上限，按住就一直走；安全靠松手/失焦/急停 + 固件 5 秒单次上限
     holdTimer = setInterval(function () { if (holdAction === action) send(action); }, 2000);
-    holdDeadline = setTimeout(function () {
-      if (holdAction) { clearHold(); send('stop'); }
-    }, 20000);
   }
 
   function release() {

@@ -756,11 +756,28 @@ class Recorder:
         self.recording = False
         self.playing = False
         self.abort = False
+        # 急停要能**立刻**打断回放：光靠 self.abort 布尔位不够，因为回放协程
+        # 可能正卡在 asyncio.sleep(两条动作之间的间隔) 里，得睡完才会检查。
+        # 用 Event 就能把这个 sleep 提前唤醒（2026-12-02 修"回放中急停失效"）。
+        self.abort_evt = None
         self.events = []
         self.t0 = 0.0
 
 
 REC = Recorder()
+
+
+def _abort_replay(reason: str) -> None:
+    """立刻中断回放：设标志 + 唤醒正在等待的协程"""
+    REC.abort = True
+    evt = REC.abort_evt
+    if evt is not None:
+        try:
+            evt.set()
+        except Exception:
+            pass
+    if reason:
+        log.info("回放被中断：%s", reason)
 
 
 # ============================ 电量估算 ============================
@@ -1787,6 +1804,12 @@ async def _send_steps(action: str, speed: int):
 
 async def apply_control(action: str, speed: int, source: str = "remote"):
     """真正下发一条遥控指令（串口优先，否则走 WiFi）。/api/control 和 /api/chat 共用。"""
+    # ★ 人工操作优先级最高（2026-12-02 修"回放中急停失效"）：
+    #   以前回放用自己的协程按时间表发指令，急停只是"再发一条 stop"，
+    #   但回放下一步照样继续发 —— 表现就是"按急停没反应，必须等它播完"。
+    #   现在只要不是回放自己发的指令，一律先打断回放，再执行。
+    if source != "replay" and REC.playing:
+        _abort_replay("急停" if action == "stop" else ("人工遥控：" + ACTIONS.get(action, action)))
     # 转向用**绝对**占空比，不乘前进速度。
     # 踩过的坑（2026-12-01）：一开始写成"相对前进速度的比例"，结果把前进调到 45% 时
     # 转向只剩 20%，扭矩不够克服原地转的静摩擦 → 车完全不动，看着像指令被切断。
@@ -1912,8 +1935,23 @@ async def replay_start():
         events = list(REC.events)
         REC.playing = True
         REC.abort = False
+        REC.abort_evt = asyncio.Event()
 
     log.info("开始回放 %d 条动作", len(events))
+
+    async def _wait(delay: float) -> bool:
+        """等到 delay 秒，或被急停提前唤醒。返回 True = 被打断"""
+        if delay <= 0:
+            return REC.abort
+        evt = REC.abort_evt
+        if evt is None:
+            await asyncio.sleep(delay)
+            return REC.abort
+        try:
+            await asyncio.wait_for(evt.wait(), timeout=delay)
+            return True
+        except asyncio.TimeoutError:
+            return REC.abort
 
     async def _run():
         try:
@@ -1923,9 +1961,7 @@ async def replay_start():
                 if REC.abort:
                     break
                 delay = (ev["t"] - base) - (time.time() - start)
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                if REC.abort:
+                if await _wait(delay):
                     break
                 await apply_control(ev["action"], ev.get("speed", CONTROL_SPEED), source="replay")
             await apply_control("stop", 0, source="replay")
@@ -1933,6 +1969,7 @@ async def replay_start():
             log.warning("回放出错：%s", e)
         finally:
             REC.playing = False
+            REC.abort_evt = None
             log.info("回放结束")
 
     asyncio.create_task(_run())
@@ -1941,7 +1978,7 @@ async def replay_start():
 
 @app.post("/api/replay/stop")
 async def replay_stop():
-    REC.abort = True
+    _abort_replay("收到停止回放请求")
     REC.playing = False
     await apply_control("stop", 0, source="replay")
     log.info("回放已中断")

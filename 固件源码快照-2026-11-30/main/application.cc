@@ -940,6 +940,10 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    // 一有唤醒就作废"待机补压"（2026-12-02：否则按过待机之后会喊不醒，
+    // 因为补压的第二次/第三次会把刚起来的会话又摁回 Idle）
+    DfyCancelStandby();
+
     // ── 本地指令词（开车）：**永远放行，不受唤醒授权限制** ──
     //
     // 为什么放在闸门前面（2026-12-02 修）：授权管的是"能不能跟它对话"（建会话、

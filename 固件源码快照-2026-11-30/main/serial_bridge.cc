@@ -147,6 +147,7 @@ int DfyWakeRemainSec() {
 void DfyWakeInvokeNow() {
     // "叫醒一次"：只有待机时才动作；已经醒着就什么都不做（不打断它说话）
     ESP_LOGI(TAG, "remote wake (once)");
+    DfyCancelStandby();               // 唤醒优先于任何待机补压
     Application::GetInstance().Schedule([]() {
         auto& app = Application::GetInstance();
         if (app.GetDeviceState() == kDeviceStateIdle) {
@@ -163,14 +164,27 @@ void DfyWakeInvokeNow() {
 //   做法：立刻压一次回 Idle，然后用一次性定时器再补压 2 次（700ms/1400ms），
 //   把协议那个"自动进聆听"盖过去。定时器回调里只调用 Schedule，不在定时器任务里干活。
 static esp_timer_handle_t s_standby_timer = nullptr;
+// 待机补压还没做完时，如果来了唤醒，必须立刻作废（否则会把刚起来的会话又摁回待机，
+// 表现就是"按过待机以后就喊不醒了"——2026-12-02 用户现场踩到）。
+static volatile bool s_standby_pending = false;
 
 static void DfyStandbyPass(int remaining);
+
+void DfyCancelStandby() {
+    if (s_standby_pending) {
+        s_standby_pending = false;
+        ESP_LOGI(TAG, "standby 补压已取消（因为来了唤醒）");
+    }
+}
 
 static void StandbyTimerCb(void*) {
     Application::GetInstance().Schedule([]() { DfyStandbyPass(1); });
 }
 
 static void DfyStandbyPass(int remaining) {
+    if (!s_standby_pending) {
+        return;                       // 已被唤醒取消，别再摁
+    }
     auto& app = Application::GetInstance();
     auto st = app.GetDeviceState();
     if (st == kDeviceStateSpeaking) {
@@ -187,16 +201,20 @@ static void DfyStandbyPass(int remaining) {
             args.callback = StandbyTimerCb;
             args.name = "dfy_standby";
             if (esp_timer_create(&args, &s_standby_timer) != ESP_OK) {
+                s_standby_pending = false;
                 return;
             }
         }
         esp_timer_stop(s_standby_timer);
         esp_timer_start_once(s_standby_timer, 700 * 1000);   // 700ms
+    } else {
+        s_standby_pending = false;
     }
 }
 
 void DfyStandbyNow() {
     ESP_LOGI(TAG, "remote standby");
+    s_standby_pending = true;
     Application::GetInstance().Schedule([]() { DfyStandbyPass(2); });
 }
 

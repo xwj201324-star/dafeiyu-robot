@@ -29,7 +29,7 @@ index 8c318f1..fdb0a12 100644
                          esp_driver_ppa
                          esp_driver_tsens
 diff --git a/main/application.cc b/main/application.cc
-index e1f0719..570f476 100644
+index e1f0719..fc15ed6 100644
 --- a/main/application.cc
 +++ b/main/application.cc
 @@ -7,6 +7,8 @@
@@ -80,10 +80,14 @@ index e1f0719..570f476 100644
          } else if (strcmp(type->valuestring, "mcp") == 0) {
              auto payload = cJSON_GetObjectItem(root, "payload");
              if (cJSON_IsObject(payload)) {
-@@ -920,6 +940,62 @@ void Application::HandleStopListeningEvent() {
+@@ -920,6 +940,66 @@ void Application::HandleStopListeningEvent() {
  }
  
  void Application::HandleWakeWordDetectedEvent() {
++    // 一有唤醒就作废"待机补压"（2026-12-02：否则按过待机之后会喊不醒，
++    // 因为补压的第二次/第三次会把刚起来的会话又摁回 Idle）
++    DfyCancelStandby();
++
 +    // ── 本地指令词（开车）：**永远放行，不受唤醒授权限制** ──
 +    //
 +    // 为什么放在闸门前面（2026-12-02 修）：授权管的是"能不能跟它对话"（建会话、

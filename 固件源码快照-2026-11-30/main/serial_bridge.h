@@ -37,6 +37,7 @@ void DfyNoteMove(const char* action, int speed, int seconds);
 void DfyWakeSet(bool enabled, int timeout_s);
 void DfyWakeInvokeNow();
 void DfyStandbyNow();
+void DfyCancelStandby();    // 来了唤醒就作废待机补压（否则会把刚起来的会话摁回去）
 bool DfyWakeEnabled();      // application.cc 用它拦唤醒词
 int DfyWakeRemainSec();     // 遥测里的 wkr
 

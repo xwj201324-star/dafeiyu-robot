@@ -45,4 +45,10 @@ int DfyWakeRemainSec();     // 遥测里的 wkr
 // 所以掉电重启也记得 —— 不需要我们再存一份。
 void DfySetVolume(int value);
 
+// WiFi 信号强度缓存（2026-12-02 修"指令延迟 90ms"）。
+// esp_wifi_sta_get_ap_info() 实测要几十毫秒，以前每次生成遥测都调它 ——
+// 遥测每 0.5 秒一次、页面又每秒轮询，等于一直在为"看一眼信号强度"付钱。
+// 现在由 wifi_bridge 的后台循环每 2 秒刷一次，生成 JSON 时直接读缓存。
+void DfyUpdateRssi(int rssi);
+
 #endif  // __SERIAL_BRIDGE_H__

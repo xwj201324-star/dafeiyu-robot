@@ -54,6 +54,12 @@ static const char* ResetReasonName(esp_reset_reason_t r) {
 static int s_pwm_l = 0;
 static int s_pwm_r = 0;
 static int64_t s_move_until_us = 0;
+// 信号强度缓存：wifi_bridge 后台每 2 秒刷新一次（见 serial_bridge.h 的说明）
+static volatile int s_rssi_cache = 0;
+
+void DfyUpdateRssi(int rssi) {
+    s_rssi_cache = rssi;
+}
 
 // ---------------------------------------------------------------- 语音唤醒授权
 // 设计决定（2026-12-01，改之前先读这段）：
@@ -151,23 +157,47 @@ void DfyWakeInvokeNow() {
     });
 }
 
+// 「一键待机」不能只压一次（2026-12-02 用户实测）：
+//   AbortSpeaking 只是让服务端别再推语音；设备在实时聆听模式下会**自动回到聆听**，
+//   所以按了待机 → 声音停了 → 它立刻又开始听。用户的原话："他只是停止说话了"。
+//   做法：立刻压一次回 Idle，然后用一次性定时器再补压 2 次（700ms/1400ms），
+//   把协议那个"自动进聆听"盖过去。定时器回调里只调用 Schedule，不在定时器任务里干活。
+static esp_timer_handle_t s_standby_timer = nullptr;
+
+static void DfyStandbyPass(int remaining);
+
+static void StandbyTimerCb(void*) {
+    Application::GetInstance().Schedule([]() { DfyStandbyPass(1); });
+}
+
+static void DfyStandbyPass(int remaining) {
+    auto& app = Application::GetInstance();
+    auto st = app.GetDeviceState();
+    if (st == kDeviceStateSpeaking) {
+        app.AbortSpeaking(kAbortReasonNone);
+    } else if (st == kDeviceStateListening) {
+        app.StopListening();
+    }
+    if (app.GetDeviceState() != kDeviceStateIdle) {
+        app.SetDeviceState(kDeviceStateIdle);
+    }
+    if (remaining > 0) {
+        if (s_standby_timer == nullptr) {
+            esp_timer_create_args_t args = {};
+            args.callback = StandbyTimerCb;
+            args.name = "dfy_standby";
+            if (esp_timer_create(&args, &s_standby_timer) != ESP_OK) {
+                return;
+            }
+        }
+        esp_timer_stop(s_standby_timer);
+        esp_timer_start_once(s_standby_timer, 700 * 1000);   // 700ms
+    }
+}
+
 void DfyStandbyNow() {
     ESP_LOGI(TAG, "remote standby");
-    Application::GetInstance().Schedule([]() {
-        auto& app = Application::GetInstance();
-        auto st = app.GetDeviceState();
-        if (st == kDeviceStateSpeaking) {
-            // 打断当前这句话；状态机会自己收尾回 Idle
-            app.AbortSpeaking(kAbortReasonNone);
-        } else if (st == kDeviceStateListening) {
-            // 结束聆听：它的事件处理里会关音频通道并回 Idle
-            app.StopListening();
-            return;
-        }
-        if (app.GetDeviceState() != kDeviceStateIdle) {
-            app.SetDeviceState(kDeviceStateIdle);
-        }
-    });
+    Application::GetInstance().Schedule([]() { DfyStandbyPass(2); });
 }
 
 // ---------------------------------------------------------------- 音量
@@ -257,12 +287,8 @@ void DfyTelemetryJson(char* out, size_t len) {
         mem_pct = 100.0f * (1.0f - (float)free_b / (float)total);
     }
 
-    // wifi rssi
-    int rssi = 0;
-    wifi_ap_record_t ap = {};
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        rssi = ap.rssi;
-    }
+    // wifi rssi：读后台缓存，不在这里查（esp_wifi_sta_get_ap_info 要几十毫秒）
+    int rssi = s_rssi_cache;
 
     uint32_t uptime_s = (uint32_t)(now / 1000000LL);
 

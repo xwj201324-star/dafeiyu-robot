@@ -25,19 +25,23 @@ static const char* kRemotePageHtml = R"HTMLPAGE(<!doctype html>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:#0b1220;color:#e6edf7;font:15px/1.5 -apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif;
-     padding:12px 12px 20px;user-select:none}
+     padding:12px 12px 20px;user-select:none;-webkit-user-select:none;
+     touch-action:manipulation;overscroll-behavior:none}
 header{display:flex;align-items:center;gap:10px;margin-bottom:12px}
 header b{font-size:19px;letter-spacing:2px}
 #st{font-size:12px;color:#7ee0ff;margin-left:auto}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#2ee6a0;margin-right:5px;vertical-align:middle}
-.pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,74px);gap:9px;margin-bottom:14px}
-.pad button{border:1px solid #1e3a5f;background:#111c2e;color:#9fd8ff;font-size:24px;border-radius:14px;font-weight:600}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,74px);gap:9px;margin-bottom:14px;
+     touch-action:none}
+.pad button{border:1px solid #1e3a5f;background:#111c2e;color:#9fd8ff;font-size:24px;border-radius:14px;font-weight:600;
+     touch-action:none}
 .pad button:active,.pad button.on{background:#16324f;border-color:#2ee6a0;color:#2ee6a0}
 .pad .up{grid-area:1/2}.pad .lf{grid-area:2/1}.pad .st{grid-area:2/2}.pad .rt{grid-area:2/3}.pad .dn{grid-area:3/2}
 .pad .st{background:#3a1220;border-color:#7a2036;color:#ff9aa8;font-size:17px}
 .pad .st:active{background:#5a1830;color:#fff}
 .estop{width:100%;padding:16px;margin-bottom:14px;border-radius:14px;border:1px solid #7a2036;
-       background:#3a1220;color:#ff9aa8;font-size:18px;font-weight:700;letter-spacing:2px}
+       background:#3a1220;color:#ff9aa8;font-size:18px;font-weight:700;letter-spacing:2px;
+       touch-action:manipulation}
 .estop:active{background:#5a1830;color:#fff;border-color:#ff6b6b}
 .row{display:flex;align-items:center;gap:10px;margin:10px 0;font-size:13px;color:#8fa8c8}
 .row input{flex:1;accent-color:#2ee6a0;height:28px}

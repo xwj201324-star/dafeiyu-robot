@@ -9,6 +9,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 
 #include "robot_motor.h"
@@ -19,6 +20,12 @@ static const char* TAG = "WifiBridge";
 
 static httpd_handle_t s_server = nullptr;
 static char s_last_ip[16] = {0};
+// 最近一次"控制类"请求的时间（esp_timer 微秒）。
+// 只统计真正要动车的请求（control/wake/standby/volume），**不算遥测轮询** ——
+// 否则页面开着就永远算"活跃"，又回到电池带不动那个坑。
+static volatile int64_t s_last_ctrl_us = 0;
+static volatile bool s_ps_low_latency = false;
+static const int64_t PS_HOLD_US = 8LL * 1000000;   // 最后一次操作后保持低延迟 8 秒
 
 static esp_err_t TelemetryHandler(httpd_req_t* req) {
     static char json[256];
@@ -29,6 +36,13 @@ static esp_err_t TelemetryHandler(httpd_req_t* req) {
 }
 
 static esp_err_t ControlHandler(httpd_req_t* req) {
+    // 有人在开车：立刻切低延迟（等后台 500ms 那一跳就太晚了，第一次点会觉得卡）
+    s_last_ctrl_us = esp_timer_get_time();
+    if (!s_ps_low_latency) {
+        s_ps_low_latency = true;
+        esp_wifi_set_ps(WIFI_PS_NONE);
+        ESP_LOGI(TAG, "wifi ps -> NONE(收到控制请求，立刻)");
+    }
     char query[160] = {0};
     char action[16] = {0};
     char val[24] = {0};
@@ -66,6 +80,7 @@ static esp_err_t ControlHandler(httpd_req_t* req) {
 }
 
 static esp_err_t WakeHandler(httpd_req_t* req) {
+    s_last_ctrl_us = esp_timer_get_time();
     char query[160] = {0};
     char val[24] = {0};
     int enabled = -1;
@@ -93,6 +108,7 @@ static esp_err_t WakeHandler(httpd_req_t* req) {
 }
 
 static esp_err_t StandbyHandler(httpd_req_t* req) {
+    s_last_ctrl_us = esp_timer_get_time();
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     DfyStandbyNow();
@@ -101,6 +117,7 @@ static esp_err_t StandbyHandler(httpd_req_t* req) {
 }
 
 static esp_err_t VolumeHandler(httpd_req_t* req) {
+    s_last_ctrl_us = esp_timer_get_time();
     char query[96] = {0};
     char val[16] = {0};
     int value = -1;
@@ -160,6 +177,13 @@ static void StartServer() {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.lru_purge_enable = true;
+    // ★ 开 keep-alive（2026-12-02，治"指令延迟 90ms"）：
+    //   实测页面每条控制指令往返 85~98ms，而 ping 只有 7ms —— 差的那 80ms 不在网线上，
+    //   而是"每次新建 TCP 连接 + 小响应体等延迟 ACK"（Nagle 的经典症状）。
+    //   开着 keep-alive，浏览器复用同一条连接，后续请求省掉握手和这个等待。
+    //   顺手把连接数放宽，避免旧连接把槽位占满（默认 7 个）。
+    cfg.keep_alive_enable = true;
+    cfg.max_open_sockets = 7;
     if (httpd_start(&s_server, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "httpd start failed");
         return;
@@ -220,22 +244,39 @@ static void BridgeTask(void* arg) {
     while (true) {
         StartServer();
         if (s_server != nullptr) {
-            // ★ 省电策略（2026-12-02 第二次调整，别再来回折腾）：
-            //   背景：固件在空闲时会把 WiFi 切成 LOW_POWER(MAX_MODEM)，那时板子
-            //   连 ARP 都不答，页面 8 秒超时、看着像"不在同一个网络"（T15 记过）。
-            //   我第一版直接强制 WIFI_PS_NONE —— 页面是秒开了，但**电流尖峰拉满**，
-            //   电池供电下 8 分钟崩 4 次（PANIC/INT_WDT/POWERON 三种混着出现）。
-            //   而昨天它用默认省电在电池上跑了 5926 秒（1.64 小时）没问题。
-            //   现在折中到 MIN_MODEM：每个 DTIM 都会醒一次，ARP/TCP 100ms 量级能应答，
-            //   页面照样打得开；平均电流远低于 NONE。
-            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+            // ★ 省电策略（2026-12-02 最终版，三种档位的取舍全在这段注释里）：
+            //
+            //   固件空闲时会自己切 LOW_POWER(MAX_MODEM) —— 那时板子连 ARP 都不答，
+            //   页面 8 秒超时、看起来像"手机和板子不在同一网络"（手册 T15）。
+            //   MIN_MODEM 能应答但**下行有 100~300ms 抖动**（原代码注释就写了
+            //   "摇杆的手感全靠关省电"），开车时手感立刻变差。
+            //   而一直 NONE 又把发射电流尖峰拉满，电池供电下 8 分钟崩 4 次。
+            //
+            //   所以按"有没有人在开车"动态切：
+            //     最近 8 秒内有控制类请求（control/wake/standby/volume）→ NONE（低延迟）
+            //     否则 → MIN_MODEM（省电，但页面仍然打得开）
+            //   注意：**遥测轮询不算活跃**，否则页面开着就永远停在 NONE，又回到电池崩那个坑。
+            bool want_low = (esp_timer_get_time() - s_last_ctrl_us) < PS_HOLD_US;
+            if (want_low != s_ps_low_latency) {
+                s_ps_low_latency = want_low;
+                esp_wifi_set_ps(want_low ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+                ESP_LOGI(TAG, "wifi ps -> %s", want_low ? "NONE(低延迟/开车中)" : "MIN_MODEM(省电)");
+            }
             // re-log the IP every 10 s so a late-connecting dashboard still finds us
-            if (tick % 5 == 0) {
+            if (tick % 20 == 0) {
                 LogIpOnce();
             }
         }
         tick++;
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        // 每 2 秒刷新一次信号强度缓存（这个调用本身要几十毫秒，不能每个请求都做）
+        if (s_server != nullptr && (tick % 4 == 0)) {
+            wifi_ap_record_t ap = {};
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                DfyUpdateRssi(ap.rssi);
+            }
+        }
+        // 500ms 一跳：控制请求进来后最多半秒就切到低延迟，手感不会察觉
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 

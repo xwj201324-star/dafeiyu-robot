@@ -220,6 +220,14 @@ static void BridgeTask(void* arg) {
     while (true) {
         StartServer();
         if (s_server != nullptr) {
+            // ★ 强制关省电（2026-12-02 修"手机打不开板载页面"）：
+            // 固件在空闲时会自己切到 LOW_POWER / MAX_MODEM（省电，音频那套要低延迟时再切回
+            // PERFORMANCE）。可一旦进了 modem sleep，板子的 TCP/ARP 应答会被拖到秒级，
+            // 实测表现是：电脑 curl 它的页面超时 8 秒、ARP 表里连它都没有 ——
+            // 现象看着像"手机和板子不在一个网络"，其实是它在打瞌睡。
+            // 只要 HTTP 服务在跑就每 2 秒把它拽回 WIFI_PS_NONE。
+            // 代价是多耗几十毫安；换来的是"随时打得开页面"，这笔账在遥控器上必须这么算。
+            esp_wifi_set_ps(WIFI_PS_NONE);
             // re-log the IP every 10 s so a late-connecting dashboard still finds us
             if (tick % 5 == 0) {
                 LogIpOnce();

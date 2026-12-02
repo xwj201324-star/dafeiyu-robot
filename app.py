@@ -59,6 +59,9 @@ SERIAL_FRESH = 2.0
 # 结论：这里的值只是"少敲它几下"，没根治；真正触发点待定位
 # （下一步要"插 USB + 强制 HTTP 轮询 + 抓串口日志"才能拿到 INT_WDT 现场）
 WIFI_POLL = 1.5
+# 调试开关文件：存在 = 插着 USB 也强制走 HTTP 轮询（复现 WiFi 模式崩溃用）
+FORCE_HTTP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "data_analysis", "raw", ".force_http")
 LOG_KEEP = 300
 WARN_DISTANCE = 20.0          # 小于这个距离就发告警
 CONTROL_SPEED = 75            # 遥控速度百分比：实测这套电源 80% 稳、100% 会掉电复位
@@ -542,7 +545,11 @@ def wifi_worker():
             _, s_ts = SERIAL.snapshot()
             serial_ok = SERIAL.connected and (time.time() - s_ts) < SERIAL_FRESH
             host = DEVICE_HOST
-            if host and not serial_ok:
+            # 调试开关：插着 USB 也强制走 HTTP 轮询。
+            # 用来复现"只走 WiFi 时板子反复 INT_WDT"那个问题 —— 不然要复现就得拔
+            # USB，可一拔就没串口日志、看不到崩溃堆栈。用文件当开关，不用重启后端。
+            force_http = os.path.isfile(FORCE_HTTP_FLAG)
+            if host and (force_http or not serial_ok):
                 parsed = parse_line(device_get("/api/telemetry", 1.5))
                 if parsed:
                     if WIFI.fails:
@@ -625,6 +632,36 @@ def parse_line(line: str) -> dict:
     return out
 
 
+DEVICE_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "data_analysis", "raw", "device.log")
+_dev_log_handle = None
+
+
+def _device_log(line: str) -> None:
+    """把设备自己打的日志（非 JSON 行）落盘，含崩溃时的 panic 堆栈。
+
+    为什么要它（2026-12-02）：这台板子"自己重启"查了很多次，每次都只能靠 uptime
+    归零去猜是掉电、看门狗还是我碰了 RST —— 真正的堆栈在设备日志里，而以前
+    这些行被 parse_line 过滤掉、直接扔了。代价只有几行代码，换来"以后所有
+    '它怎么又抽风了'都有原文可查"。
+    """
+    global _dev_log_handle
+    if not line:
+        return
+    try:
+        if _dev_log_handle is None:
+            os.makedirs(os.path.dirname(DEVICE_LOG), exist_ok=True)
+            _dev_log_handle = open(DEVICE_LOG, "a", encoding="utf-8")
+            _dev_log_handle.write("\n===== 设备日志开始 %s =====\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+            _dev_log_handle.flush()
+        _dev_log_handle.write("%s %s\n" % (time.strftime("%H:%M:%S"), line))
+        # 每行都落盘：不 flush 的话内容停在 Python 的缓冲区里，进程活着就看不到，
+        # 而"它刚崩过，我要立刻看日志"恰恰是最需要它的时刻
+        _dev_log_handle.flush()
+    except OSError:
+        pass
+
+
 def pick_port(hint: str):
     if hint:
         return hint
@@ -669,10 +706,10 @@ def serial_worker(hint: str):
                             save_device_host(host)
                             log.info("设备 WiFi 地址已记录：%s（拔掉 USB 会自动切到 WiFi）", host)
                 parsed = parse_line(text)
+                if not parsed:
+                    _device_log(text)
                 if parsed:
                     SERIAL.update(parsed)
-                else:
-                    log.debug("设备原始输出：%s", text[:120])
             SERIAL.ser = None
             ser.close()
         except Exception as e:

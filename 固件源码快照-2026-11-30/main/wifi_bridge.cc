@@ -12,6 +12,7 @@
 #include "esp_wifi.h"
 
 #include "robot_motor.h"
+#include "remote_page.h"
 #include "serial_bridge.h"
 
 static const char* TAG = "WifiBridge";
@@ -121,6 +122,14 @@ static esp_err_t VolumeHandler(httpd_req_t* req) {
     return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t PageHandler(httpd_req_t* req) {
+    // 板载遥控页面：电脑关机时用手机打开 http://<板子IP>/ 就能开车。
+    // 页面是从 flash 里直接发的（不占内存），所以电脑不在也能用。
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, kRemotePageHtml, HTTPD_RESP_USE_STRLEN);
+}
+
 static bool StaConnected() {
     wifi_ap_record_t ap = {};
     return esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
@@ -155,6 +164,18 @@ static void StartServer() {
         ESP_LOGE(TAG, "httpd start failed");
         return;
     }
+    httpd_uri_t page = {};
+    page.uri = "/";
+    page.method = HTTP_GET;
+    page.handler = PageHandler;
+    httpd_register_uri_handler(s_server, &page);
+
+    httpd_uri_t page2 = {};
+    page2.uri = "/remote";
+    page2.method = HTTP_GET;
+    page2.handler = PageHandler;
+    httpd_register_uri_handler(s_server, &page2);
+
     httpd_uri_t telemetry = {};
     telemetry.uri = "/api/telemetry";
     telemetry.method = HTTP_GET;

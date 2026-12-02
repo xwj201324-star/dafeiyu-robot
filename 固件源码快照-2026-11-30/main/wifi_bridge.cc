@@ -220,14 +220,15 @@ static void BridgeTask(void* arg) {
     while (true) {
         StartServer();
         if (s_server != nullptr) {
-            // ★ 强制关省电（2026-12-02 修"手机打不开板载页面"）：
-            // 固件在空闲时会自己切到 LOW_POWER / MAX_MODEM（省电，音频那套要低延迟时再切回
-            // PERFORMANCE）。可一旦进了 modem sleep，板子的 TCP/ARP 应答会被拖到秒级，
-            // 实测表现是：电脑 curl 它的页面超时 8 秒、ARP 表里连它都没有 ——
-            // 现象看着像"手机和板子不在一个网络"，其实是它在打瞌睡。
-            // 只要 HTTP 服务在跑就每 2 秒把它拽回 WIFI_PS_NONE。
-            // 代价是多耗几十毫安；换来的是"随时打得开页面"，这笔账在遥控器上必须这么算。
-            esp_wifi_set_ps(WIFI_PS_NONE);
+            // ★ 省电策略（2026-12-02 第二次调整，别再来回折腾）：
+            //   背景：固件在空闲时会把 WiFi 切成 LOW_POWER(MAX_MODEM)，那时板子
+            //   连 ARP 都不答，页面 8 秒超时、看着像"不在同一个网络"（T15 记过）。
+            //   我第一版直接强制 WIFI_PS_NONE —— 页面是秒开了，但**电流尖峰拉满**，
+            //   电池供电下 8 分钟崩 4 次（PANIC/INT_WDT/POWERON 三种混着出现）。
+            //   而昨天它用默认省电在电池上跑了 5926 秒（1.64 小时）没问题。
+            //   现在折中到 MIN_MODEM：每个 DTIM 都会醒一次，ARP/TCP 100ms 量级能应答，
+            //   页面照样打得开；平均电流远低于 NONE。
+            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
             // re-log the IP every 10 s so a late-connecting dashboard still finds us
             if (tick % 5 == 0) {
                 LogIpOnce();

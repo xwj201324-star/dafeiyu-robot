@@ -296,6 +296,13 @@ void DfyTelemetryJson(char* out, size_t len) {
 }
 
 static void EmitTelemetry() {
+    // ★ 没有 USB 主机连着就别打印（2026-12-02 修"拔掉 USB 就反复重启"）：
+    //   USB-Serial-JTAG 那头没人接时，往它写会阻塞或空转；这一行每 0.5 秒跑一次，
+    //   一旦卡住就把任务看门狗招来（实测 last_rst=INT_WDT，而且只在没插 USB 时复现）。
+    //   没插 USB 时遥测走 WiFi（wifi_bridge 的 /api/telemetry），功能一点不少。
+    if (!usb_serial_jtag_is_connected()) {
+        return;
+    }
     static char json[256];
     DfyTelemetryJson(json, sizeof(json));
     printf("%s\n", json);
@@ -460,6 +467,13 @@ static void BridgeTask(void* arg) {
         if (now >= next_emit) {
             next_emit = now + 500000LL;
             EmitTelemetry();
+        }
+        // ★ 读不到东西时必须让出 CPU（2026-12-02）。
+        //   没插 USB 时 read_bytes 可能立刻返回 0（不按 timeout 等待），
+        //   这个 while(true) 就会变成满速空转 —— 主循环被饿死、看门狗复位，
+        //   表现就是"拔了 USB 板子一直重启"。让出 20ms 一点不影响手感（指令是毫秒级进来的）。
+        if (r <= 0) {
+            vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
 }

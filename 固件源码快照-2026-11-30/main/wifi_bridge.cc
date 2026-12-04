@@ -24,11 +24,19 @@ static char s_last_ip[16] = {0};
 // 只统计真正要动车的请求（control/wake/standby/volume），**不算遥测轮询** ——
 // 否则页面开着就永远算"活跃"，又回到电池带不动那个坑。
 static volatile int64_t s_last_ctrl_us = 0;
+// 最近一次"任何 HTTP 请求"的时间（含遥测轮询）。
+// 2026-12-04 加：板载页开着时每秒轮询一次遥测，如果只认控制请求，
+// 那么"隔一会儿按一下"的第一次点击总要先等 PS 唤醒（实测 200~300ms），
+// 用户感受就是"离线版延迟特别大"。所以让页面自己的轮询也算"有人在场"，
+// 页面关掉 6 秒后自动回到省电档。
+static volatile int64_t s_last_req_us = 0;
 static volatile bool s_ps_low_latency = false;
-static const int64_t PS_HOLD_US = 8LL * 1000000;   // 最后一次操作后保持低延迟 8 秒
+static const int64_t PS_HOLD_US = 8LL * 1000000;      // 最后一次控制后保持低延迟 8 秒
+static const int64_t PS_REQ_HOLD_US = 6LL * 1000000;  // 最后一次任意请求后保持低延迟 6 秒
 
 static esp_err_t TelemetryHandler(httpd_req_t* req) {
     static char json[256];
+    s_last_req_us = esp_timer_get_time();
     DfyTelemetryJson(json, sizeof(json));
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -38,6 +46,7 @@ static esp_err_t TelemetryHandler(httpd_req_t* req) {
 static esp_err_t ControlHandler(httpd_req_t* req) {
     // 有人在开车：立刻切低延迟（等后台 500ms 那一跳就太晚了，第一次点会觉得卡）
     s_last_ctrl_us = esp_timer_get_time();
+    s_last_req_us = s_last_ctrl_us;
     if (!s_ps_low_latency) {
         s_ps_low_latency = true;
         esp_wifi_set_ps(WIFI_PS_NONE);
@@ -81,6 +90,7 @@ static esp_err_t ControlHandler(httpd_req_t* req) {
 
 static esp_err_t WakeHandler(httpd_req_t* req) {
     s_last_ctrl_us = esp_timer_get_time();
+    s_last_req_us = s_last_ctrl_us;
     char query[160] = {0};
     char val[24] = {0};
     int enabled = -1;
@@ -109,6 +119,7 @@ static esp_err_t WakeHandler(httpd_req_t* req) {
 
 static esp_err_t StandbyHandler(httpd_req_t* req) {
     s_last_ctrl_us = esp_timer_get_time();
+    s_last_req_us = s_last_ctrl_us;
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     DfyStandbyNow();
@@ -118,6 +129,7 @@ static esp_err_t StandbyHandler(httpd_req_t* req) {
 
 static esp_err_t VolumeHandler(httpd_req_t* req) {
     s_last_ctrl_us = esp_timer_get_time();
+    s_last_req_us = s_last_ctrl_us;
     char query[96] = {0};
     char val[16] = {0};
     int value = -1;
@@ -256,7 +268,11 @@ static void BridgeTask(void* arg) {
             //     最近 8 秒内有控制类请求（control/wake/standby/volume）→ NONE（低延迟）
             //     否则 → MIN_MODEM（省电，但页面仍然打得开）
             //   注意：**遥测轮询不算活跃**，否则页面开着就永远停在 NONE，又回到电池崩那个坑。
-            bool want_low = (esp_timer_get_time() - s_last_ctrl_us) < PS_HOLD_US;
+            //   注意：遥测轮询算"页面还开着"（6 秒窗口），控制请求算"有人在开车"（8 秒窗口）。
+            //   页面关掉 6 秒后自动回 MIN_MODEM，避免一直 NONE 把电池拉崩。
+            const int64_t now_us = esp_timer_get_time();
+            bool want_low = (now_us - s_last_ctrl_us) < PS_HOLD_US
+                            || (now_us - s_last_req_us) < PS_REQ_HOLD_US;
             if (want_low != s_ps_low_latency) {
                 s_ps_low_latency = want_low;
                 esp_wifi_set_ps(want_low ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);

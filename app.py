@@ -2401,6 +2401,87 @@ async def kick(body: KickIn, request: Request):
     return {"ok": True, "id": body.id}
 
 
+# ---------- 复位留证 / 落盘状态（给前端「崩溃与留证」卡片，纯只读）----------
+CRASH_NAME_RE = re.compile(r"^crash_\d{8}_\d{6}\.(csv|json)$")
+
+
+def _crash_items():
+    items = []
+    try:
+        names = os.listdir(CRASH_DIR)
+    except OSError:
+        return items                     # 目录还没有 = 还没复位过，不是错误
+    for name in names:
+        m = CRASH_NAME_RE.match(name)
+        if not m or m.group(1) != "json":
+            continue
+        path = os.path.join(CRASH_DIR, name)
+        try:
+            # utf-8-sig：容忍带 BOM 的 meta（PowerShell 之类写出来的 json 会有 BOM，
+            # 用 utf-8 读会抛 ValueError 然后被静默跳过 —— 于是"有文件但列表为空"）
+            with open(path, encoding="utf-8-sig") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            continue
+        csvpath = path[:-5] + ".csv"
+        try:
+            size = os.path.getsize(csvpath)
+        except OSError:
+            size = 0
+        items.append({
+            "file": os.path.basename(csvpath),
+            "meta_file": name,
+            "time": meta.get("time"),
+            "reason": meta.get("reason"),
+            "prev_uptime": meta.get("prev_uptime"),
+            "new_uptime": meta.get("new_uptime"),
+            "rows": meta.get("rows"),
+            "window_s": meta.get("window_s"),
+            "size_kb": round(size / 1024.0, 1),
+            "has_csv": bool(size),
+        })
+    items.sort(key=lambda x: x.get("time") or "", reverse=True)
+    return items
+
+
+@app.get("/api/crashes")
+async def list_crashes(limit: int = 20):
+    """复位留证列表：每次设备复位切出的「复位前 12 秒」遥测（新的在前）。
+
+    只读。没有目录时返回空列表 + count=0，前端据此显示空状态，不要报错。
+    原因字段的读法：USB/POWERON = 人为或工具导致，BROWNOUT = 供电，TASK_WDT/INT_WDT/PANIC = 固件。
+    """
+    n = max(1, min(limit, 100))
+    items = _crash_items()
+    return {"count": len(items), "keep": CRASH_KEEP, "items": items[:n], "dir": CRASH_DIR}
+
+
+@app.get("/api/crashes/{name}")
+async def get_crash(name: str):
+    """下载某次留证（.csv / .json）。文件名必须符合 crash_YYYYMMDD_HHMMSS.ext，防路径穿越。"""
+    if not CRASH_NAME_RE.match(name):
+        return JSONResponse({"ok": False, "error": "bad name"}, status_code=400)
+    path = os.path.join(CRASH_DIR, name)
+    if not os.path.isfile(path):
+        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+    with open(path, "rb") as f:
+        body = f.read()
+    media = ("text/csv; charset=utf-8" if name.endswith(".csv")
+             else "application/json; charset=utf-8")
+    return Response(content=body, media_type=media,
+                    headers={"Content-Disposition": 'attachment; filename="%s"' % name})
+
+
+@app.get("/api/storage")
+async def storage():
+    """落盘状态：连续遥测正在写哪个文件、写了多少行、有没有报错；以及留证份数。"""
+    return {
+        "live": TELEM_LOG.status(),
+        "crashes": {"count": crash_count(), "keep": CRASH_KEEP, "dir": CRASH_DIR},
+        "raw_dir": RAW_DIR,
+    }
+
+
 @app.get("/api/brownouts")
 async def list_brownouts(limit: int = 50):
     """掉电账本：设备每次 uptime 归零都记一笔。

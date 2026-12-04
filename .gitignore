@@ -60,6 +60,13 @@ build/
 # 中继运行日志（运行时产物）
 robot/relay/*.log
 
+# 中继运行时状态：口令、DSH 端口、临时探测脚本的输出（2026-12-04 补，见手册 D10）
+robot/relay/relay-token.txt
+robot/relay/dsh-port.txt
+robot/relay/dsh-ports.txt
+*.token
+.env
+
 # 技能包生成物（由 tools/skill_pack.py 从 工程手册/ 生成，不进版本库）
 dist/
 

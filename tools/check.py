@@ -166,10 +166,16 @@ def check_api_routes():
 def check_runtime_files():
     out = run([GIT, "-C", ROOT, "-c", "core.quotepath=false", "ls-files"])
     files = [f.strip() for f in out.splitlines() if f.strip()]
+    # 反例要按"类别"想，不能只按"文件名"想：2026-12-04 中继口令 relay-token.txt
+    # 被提交进公开仓库，就是因为下面只列了 device.json / battery.json。
     bad = [f for f in files
            if f in ("device.json", "battery.json")
            or f.startswith("data_analysis/raw/")
-           or f.endswith(".mp4") or f.endswith(".wav")]
+           or f.startswith("robot/relay/") and (
+               f.endswith(".log") or "token" in f.lower()
+               or f.startswith("robot/relay/dsh-port"))
+           or f.endswith((".mp4", ".wav", ".env"))
+           or f.endswith(".token")]
     if bad:
         return False, "运行时/私有文件被提交进 git：" + ", ".join(bad[:5])
     return True, f"{len(files)} 个受控文件里无运行时产物"

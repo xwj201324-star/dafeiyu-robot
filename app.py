@@ -2428,6 +2428,20 @@ def _crash_items():
             size = os.path.getsize(csvpath)
         except OSError:
             size = 0
+        # 完整性校验：真的留证是 dump_crash_slice 写的（表头 time_iso,voltage_v,…），
+        # 行数必须等于 meta.rows。对不上就标 suspect —— 界面要能区分"真事故"和"测试假数据"。
+        # （2026-12-04 血的教训：3 份 UI 测试造的假留证被当成真实故障记录了一轮回答。）
+        suspect = ""
+        try:
+            with open(csvpath, encoding="utf-8-sig") as f:
+                header = f.readline().strip()
+                body_lines = sum(1 for _ in f)
+            if not header.startswith("time_iso,"):
+                suspect = "表头不是留证格式"
+            elif meta.get("rows") is not None and int(meta.get("rows")) != body_lines:
+                suspect = "行数 %d ≠ meta.rows %s" % (body_lines, meta.get("rows"))
+        except (OSError, ValueError) as e:
+            suspect = "CSV 读不出来：%s" % e
         items.append({
             "file": os.path.basename(csvpath),
             "meta_file": name,
@@ -2439,6 +2453,7 @@ def _crash_items():
             "window_s": meta.get("window_s"),
             "size_kb": round(size / 1024.0, 1),
             "has_csv": bool(size),
+            "suspect": suspect,
         })
     items.sort(key=lambda x: x.get("time") or "", reverse=True)
     return items

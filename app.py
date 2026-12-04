@@ -748,6 +748,114 @@ LAST_FRAME = {"type": "data", "mode": "sim", "logs": []}
 CHAT_HISTORY = deque(maxlen=30)
 HISTORY = deque(maxlen=4000)          # 最近约 33 分钟的完整帧，供 CSV 导出
 
+RAW_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_analysis", "raw"))
+
+TL_HEADER = ["time_iso", "ts", "mode", "voltage_v", "distance_cm", "status", "emotion",
+             "wifi_rssi_dbm", "memory_pct", "pwm_left", "pwm_right", "latency_ms",
+             "uptime_s", "drive", "warning"]
+
+
+class TelemLog:
+    """把每一帧遥测持续落盘（按大小滚动）。
+
+    为什么要有它：做完 M1 步骤 4 才发现——真实复位那一刻**没有遥测**。
+    原因是导出 CSV 是手动点的，而故障不会等你点导出。这里改成自动落盘，
+    列名与 /api/export.csv 完全一致，所以分析脚本不用改。
+
+    环境变量：
+        DFY_TELEMETRY_LOG=0     关闭落盘（调试用）
+        DFY_TELEMETRY_MAX_MB    单文件上限，默认 4
+        DFY_TELEMETRY_KEEP      保留文件数，默认 6
+    """
+
+    def __init__(self, base_dir, sub="live"):
+        self.dir = os.path.join(base_dir, sub)
+        self.enabled = os.environ.get("DFY_TELEMETRY_LOG", "1") != "0"
+        try:
+            self.max_bytes = int(float(os.environ.get("DFY_TELEMETRY_MAX_MB", "4")) * 1024 * 1024)
+            self.keep = max(1, int(os.environ.get("DFY_TELEMETRY_KEEP", "6")))
+        except ValueError:
+            self.max_bytes, self.keep = 4 * 1024 * 1024, 6
+        self.fh = None
+        self.path = ""
+        self.rows = 0
+        self.bytes = 0
+        self.errors = 0
+
+    def _open(self):
+        import csv
+        os.makedirs(self.dir, exist_ok=True)
+        name = "live_" + time.strftime("%Y%m%d_%H%M%S") + ".csv"
+        self.path = os.path.join(self.dir, name)
+        self.fh = open(self.path, "w", encoding="utf-8-sig", newline="")
+        csv.writer(self.fh).writerow(TL_HEADER)
+        self.fh.flush()
+        self.rows, self.bytes = 0, 0
+        log.info("遥测落盘开始：%s", self.path)
+
+    def _prune(self):
+        try:
+            files = sorted(
+                (os.path.join(self.dir, n) for n in os.listdir(self.dir)
+                 if n.startswith("live_") and n.endswith(".csv")))
+            for old in files[:max(0, len(files) - self.keep)]:
+                if old != self.path:
+                    os.remove(old)
+        except OSError as e:
+            log.warning("清理旧落盘文件失败：%s", e)
+
+    def _rotate(self):
+        try:
+            self.fh.close()
+        except OSError:
+            pass
+        self.fh = None
+        self._prune()
+        self._open()
+
+    def append_frame(self, f):
+        """f 是 sampler 里那一帧（HISTORY 用的同一个 dict）。"""
+        if not self.enabled:
+            return
+        import csv
+        import io
+        row = [
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f["ts"])),
+            "%.3f" % f["ts"], f["mode"], f["voltage"], f["distance"], f["status"],
+            f["emotion"], f["wifi_rssi"], f["memory_usage"], f["pwm_left"], f["pwm_right"],
+            f["latency"], f["uptime"], f["drive"], f["warning"],
+        ]
+        try:
+            if self.fh is None:
+                self._open()
+            buf = io.StringIO()
+            csv.writer(buf).writerow(row)
+            line = buf.getvalue()
+            self.fh.write(line)
+            self.fh.flush()          # 掉电也要留下最后一帧，所以每帧 flush
+            self.rows += 1
+            self.bytes += len(line.encode("utf-8"))
+            if self.bytes >= self.max_bytes:
+                self._rotate()
+        except Exception as e:       # 落盘失败绝不能影响采样主循环
+            self.errors += 1
+            if self.errors in (1, 10, 100):
+                log.warning("遥测落盘失败（第 %d 次，不影响采样）：%s", self.errors, e)
+
+    def status(self):
+        return {
+            "enabled": self.enabled,
+            "path": self.path,
+            "rows": self.rows,
+            "size_kb": round(self.bytes / 1024.0, 1),
+            "keep": self.keep,
+            "max_mb": round(self.max_bytes / 1024.0 / 1024.0, 2),
+            "errors": self.errors,
+        }
+
+
+TELEM_LOG = TelemLog(RAW_DIR)
+
 
 # ============================ 录制 / 回放 ============================
 class Recorder:
@@ -1038,7 +1146,7 @@ async def sampler():
             frame = build_frame(logs)
             LAST_FRAME.clear()
             LAST_FRAME.update(frame)
-            HISTORY.append({
+            row = {
                 "ts": frame["ts"], "mode": frame["mode"],
                 "voltage": frame["voltage"], "distance": frame["distance"],
                 "status": frame["status"], "emotion": frame["emotion"],
@@ -1048,7 +1156,9 @@ async def sampler():
                 "latency": frame["latency"], "uptime": frame["uptime"],
                 "warning": frame.get("warning") or "",
                 "drive": frame.get("drive") or "",
-            })
+            }
+            HISTORY.append(row)
+            TELEM_LOG.append_frame(row)          # 同一帧，顺手落盘（故障不会等手动导出）
             await HUB.broadcast(json.dumps(frame, ensure_ascii=False))
         except asyncio.CancelledError:
             raise
@@ -1745,6 +1855,7 @@ async def health():
         "recording": REC.recording,
         "playing": REC.playing,
         "recorded": len(REC.events),
+        "telemetry_log": TELEM_LOG.status(),
         # 四灯自检：每一环单独判定
         "lights": {
             "backend": True,

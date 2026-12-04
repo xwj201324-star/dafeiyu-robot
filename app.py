@@ -856,6 +856,69 @@ class TelemLog:
 
 TELEM_LOG = TelemLog(RAW_DIR)
 
+CRASH_DIR = os.path.join(RAW_DIR, "crash")
+CRASH_KEEP = 20
+
+
+def dump_crash_slice(why, prev_up, up, rows, now=None):
+    """设备一复位，就把复位前那几秒的遥测单独切一份出来。
+
+    为什么不用连续落盘的大文件凑合：
+    ① 大文件按时间滚，出事后再去翻很容易被下一轮数据挤掉；
+    ② "一次事故 = 一个 8 秒文件"，正好对应 link-health 的前兆窗口口径；
+    ③ 切片里带复位原因，归因不用再靠猜。
+
+    rows 传 history（HISTORY 里的 dict），只取 ts 在 [now-12s, now] 的。返回切片路径，失败返回 None。
+    """
+    import csv
+    import json
+    if now is None:
+        now = time.time()
+    try:
+        os.makedirs(CRASH_DIR, exist_ok=True)
+        kept = [r for r in rows if isinstance(r.get("ts"), (int, float)) and now - 12 <= r["ts"] <= now + 1]
+        name = "crash_" + time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+        path = os.path.join(CRASH_DIR, name + ".csv")
+        with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(TL_HEADER)
+            for r in kept:
+                w.writerow([
+                    time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])),
+                    "%.3f" % r["ts"], r["mode"], r["voltage"], r["distance"], r["status"],
+                    r["emotion"], r["wifi_rssi"], r["memory_usage"], r["pwm_left"], r["pwm_right"],
+                    r["latency"], r["uptime"], r["drive"], r["warning"],
+                ])
+        with open(os.path.join(CRASH_DIR, name + ".json"), "w", encoding="utf-8") as fh:
+            json.dump({
+                "ts": round(now, 3),
+                "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                "reason": why,
+                "prev_uptime": int(prev_up) if isinstance(prev_up, (int, float)) else prev_up,
+                "new_uptime": int(up) if isinstance(up, (int, float)) else up,
+                "rows": len(kept),
+                "window_s": 12,
+            }, fh, ensure_ascii=False, indent=1)
+        # 只留最近 CRASH_KEEP 次
+        files = sorted(n for n in os.listdir(CRASH_DIR) if n.startswith("crash_"))
+        for old in files[:max(0, len(files) - CRASH_KEEP * 2)]:
+            try:
+                os.remove(os.path.join(CRASH_DIR, old))
+            except OSError:
+                pass
+        log.warning("已切出复位前 %d 帧遥测：%s（原因 %s）", len(kept), path, why)
+        return path
+    except Exception as e:
+        log.warning("切复位快照失败（不影响采样）：%s", e)
+        return None
+
+
+def crash_count():
+    try:
+        return len([n for n in os.listdir(CRASH_DIR) if n.endswith(".csv")])
+    except OSError:
+        return 0
+
 
 # ============================ 录制 / 回放 ============================
 class Recorder:
@@ -1107,6 +1170,8 @@ def build_frame(logs):
             else:
                 log.warning("⚠ 设备重启了！uptime %d → %d —— 复位原因=%s", int(prev), int(up), why)
             note_boot(prev, up, frame)
+            # 顺手把复位前那几秒切出来（这是「8 秒前兆」唯一能兑现的地方）
+            dump_crash_slice(why, prev, up, list(HISTORY), now)
         _LAST_UPTIME["v"] = up
     # 真机上电机在转，但设备的语音状态还是 Idle，面板会显示 Standby 对不上：
     # 这里按遥控状态补一个 Run，只在设备没进入说话/聆听时生效
@@ -1856,6 +1921,7 @@ async def health():
         "playing": REC.playing,
         "recorded": len(REC.events),
         "telemetry_log": TELEM_LOG.status(),
+        "crash_slices": crash_count(),
         # 四灯自检：每一环单独判定
         "lights": {
             "backend": True,

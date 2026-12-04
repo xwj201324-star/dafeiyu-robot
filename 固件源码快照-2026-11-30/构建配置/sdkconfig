@@ -961,7 +961,7 @@ CONFIG_PARTITION_TABLE_MD5=y
 #
 # Xiaozhi Assistant
 #
-CONFIG_OTA_URL="http://192.168.1.199:8765/xiaozhi/ota/"
+CONFIG_OTA_URL="http://172.21.222.142:8765/xiaozhi/ota/"
 # default:
 # CONFIG_FLASH_NONE_ASSETS is not set
 # default:

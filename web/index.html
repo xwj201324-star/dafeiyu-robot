@@ -6319,6 +6319,7 @@
       bottom:calc(184px + env(safe-area-inset-bottom));
     }
   }
+
 </style>
 
 <script id="layout2-js">
@@ -7113,6 +7114,32 @@ body.guest-solo #ctlDock .ctl-warn{
   body.guest-solo #ctlDock .ctl-row{ flex:1 1 auto !important; }
   body.guest-solo #ctlDock .ctl-p{ min-width:44px; height:48px; }
   body.guest-solo #ctlDock .ctl-stop{ height:56px; }
+}
+
+/* 桌面窗口被压矮（1280×800 的屏、浏览器只分到 544 高）时，上面那条矮屏断点
+   会把右栏改成「遥控浮条 + 隐藏摇杆圆钮」——这部分是对的，但它顺手把崩溃卡
+   也藏了。桌面上这不成立：日志列切一半就够放，曲线跨两行反而更高。
+   只补 min-width:1000px 这一档，手机横屏（≤999）维持原样。 */
+@media (orientation:landscape) and (max-height:560px) and (min-width:1000px){
+  .dash{
+    grid-template-rows:minmax(0,1.15fr) minmax(0,1fr);
+    grid-template-areas:"status chart logs" "status crash logs";
+    /* 唤醒卡的浮动条压在这里：多留 40px，别让它盖住日志最后两行 */
+    padding-bottom:calc(194px + env(safe-area-inset-bottom));
+  }
+  .crash-card{ display:flex !important; }
+  /* 这一格是横的（≈640×150），竖着排会剩一大片空白：四行拆成两列，
+     「查看 / 状态」横跨整行。右列整块留给日志，顺带避开唤醒条浮动的位置 */
+  .crash-card .cc-body{
+    display:grid; grid-template-columns:1fr 1fr;
+    column-gap:18px; align-content:start;
+  }
+  .crash-card .cc-body > .cc-more,
+  .crash-card .cc-body > .cc-state,
+  .crash-card .cc-body > .cc-err{ grid-column:1 / -1; }
+  .crash-card .cc-head{ margin-bottom:2px; }
+  .crash-card .cc-row{ min-height:16px; }
+  .crash-card .cc-list{ max-height:74px; }
 }
 </style>
 

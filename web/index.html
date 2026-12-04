@@ -308,7 +308,7 @@
       minmax(150px,.85fr);
     grid-template-areas:
       "chart  chart  status"
-      "gauges counter status"
+      "gauges counter crash"
       "chat   chat   drive"
       "logs   logs   logs";
     gap:12px;
@@ -1241,6 +1241,7 @@
         "chart"
         "gauges"
         "counter"
+        "crash"
         "drive"
         "chat"
         "logs";
@@ -2615,6 +2616,7 @@
   /* ===================== 9. 建 / 拆 ===================== */
   function build() {
     if (els.card) return;
+    /* 挂进主栅格（.dash）当一格，而不是浮在 body 上：位置交给布局算 */
     var host = $(MOUNT_ID) || document.body;
 
     var card = document.createElement('section');
@@ -2803,6 +2805,527 @@
       t = setTimeout(function () { t = null; if (!S.mounted) probe(); }, 400);
     }).observe(box, { attributes: true, attributeFilter: ['data-state'] });
   });
+})();
+</script>
+<script id="crash-js">
+/*
+  [CRASH 1.0] 崩溃与留证卡片（2026-12-04）
+  ---------------------------------------------------------------------------
+  一句话：后端每帧遥测都在落盘、每次复位都会切出「复位前 12 秒」，这张卡就是
+  把「到底有没有录下来」摆在界面上——演示时能直接说「这是一次真实复位的留证，
+  点这里下载它」。
+
+  只打这三个接口，一个都不新增（全是只读）：
+    GET  /api/crashes?limit=20     留证列表（count=0 是「还没复位过」，不是错误）
+    GET  /api/storage              落盘状态（写到哪个文件、多少行、几个字节、错几次）
+    GET  /api/crashes/{file}       下载某一份（.csv / .json）
+  在线时长不另开轮询：主脚本的遥测 socket 每帧都带 uptime，这里只是包一层旁听。
+
+  为什么放在 body 靠前位置（紧跟 wake-js）：这里也要包 window.WebSocket 才能
+  旁听到 uptime。DOM 相关的活全部等 DOMContentLoaded 再做，放前面无害。
+
+  刻意不做的三件事：
+    ① 不把复位一律标红 —— 重启后端会来一条 USB/POWERON，标红等于自己骗自己
+    ② 不给卡片铺底色 —— 徽标颜色只染文字和边框
+    ③ 不用 alert/confirm/prompt —— 失败一律写在卡片自己的状态行里
+*/
+(function () {
+  'use strict';
+
+  var MOUNT_ID = 'crashMount';
+  var LIST_N = 5;               // 折叠列表里显示最近几次
+  var REC_MS = 6000;            // 落盘状态刷新间隔（行数会一直涨，稍微勤一点）
+  var CRASH_MS = 18000;         // 留证列表刷新间隔（复位很罕见，不必勤）
+
+  var S = {
+    mounted: false,
+    loaded: false,              // 成功读到过至少一份服务端数据
+    down: false,                // 后端整个不通（403 不算）
+    deny: false,                // 403：这个角色不让看
+    live: null,                 // /api/storage.live
+    crashes: null,              // /api/crashes 整个返回体
+    keepInfo: null,             // /api/storage.crashes（count/keep 兜底）
+    up: null,                   // 板子 uptime（秒）
+    upAt: 0,                    // 上面那个值的到手时刻
+    foldPref: null,             // null=跟随视口；true=手动展开；false=手动收起
+    listOpen: false,
+    listSig: '',                // 列表指纹：没变就不重建 DOM（否则每 6 秒白抖一次）
+    flash: null,                // {text, kind, until} 下载反馈
+    tickRec: null,
+    tickCrash: null,
+    tickUp: null
+  };
+
+  var els = {};
+  var mqNarrow = window.matchMedia ? window.matchMedia('(max-width:699px)') : null;
+  var mqPad = window.matchMedia ? window.matchMedia('(orientation:landscape) and (max-height:560px)') : null;
+
+  function $(id) { return document.getElementById(id); }
+  function whenReady(fn) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fn, { once: true });
+    else fn();
+  }
+
+  /* ===================== 1. 格式化（界面文案只在这里生成） ===================== */
+  function fmtUp(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    var h = Math.floor(sec / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    if (h > 0) return h + ' 时 ' + m + ' 分';
+    if (m > 0) return m + ' 分 ' + s + ' 秒';
+    return s + ' 秒';
+  }
+
+  /* "2026-12-04 12:00:00" → "12-04 12:00:00"（年份对当天没意义，省下来给徽标） */
+  function fmtTime(t) {
+    var str = String(t == null ? '' : t);
+    var m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(str);
+    if (m) return m[2] + '-' + m[3] + ' ' + m[4];
+    return str;
+  }
+
+  function fmtSize(kb) {
+    var v = Number(kb);
+    if (!isFinite(v) || v < 0) return '—';
+    return (v >= 1024 ? (v / 1024).toFixed(1) + ' MB' : v.toFixed(1) + ' KB');
+  }
+
+  /* 原因 → 徽标。USB/POWERON 是人为或工具导致，BROWNOUT 是供电，WDT/PANIC 是固件。
+     全标红会把「我重启了一次后端」误读成「设备不稳定」，所以必须分开。 */
+  function reasonInfo(r) {
+    var v = String(r == null ? '' : r).toUpperCase();
+    if (v === 'BROWNOUT') return { cls: 'b-red', text: v };
+    if (v === 'TASK_WDT' || v === 'INT_WDT' || v === 'PANIC') return { cls: 'b-orange', text: v };
+    if (v === 'USB' || v === 'POWERON') return { cls: 'b-gray', text: v };
+    return { cls: 'b-gray', text: v || '未知' };
+  }
+
+  function badgeEl(reason) {
+    var info = reasonInfo(reason);
+    var b = document.createElement('span');
+    b.className = 'cc-badge ' + info.cls;
+    b.textContent = info.text;
+    return b;
+  }
+
+  /* ===================== 2. WS 旁听：只要 uptime，不碰别人任何行为 ===================== */
+  function onFrame(ev) {
+    var m;
+    try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (!m || typeof m !== 'object') return;
+    if (typeof m.uptime === 'number' && isFinite(m.uptime)) {
+      S.up = m.uptime;
+      S.upAt = Date.now();
+      paintUp();
+    }
+  }
+
+  var NativeWS = window.WebSocket;
+  if (typeof NativeWS === 'function') {
+    var PatchedWS = function (url, protocols) {
+      var sock = (arguments.length > 1) ? new NativeWS(url, protocols) : new NativeWS(url);
+      try { sock.addEventListener('message', onFrame, false); } catch (e) { /* 忽略 */ }
+      return sock;
+    };
+    PatchedWS.prototype = NativeWS.prototype;
+    PatchedWS.CONNECTING = 0;
+    PatchedWS.OPEN = 1;
+    PatchedWS.CLOSING = 2;
+    PatchedWS.CLOSED = 3;
+    try { window.WebSocket = PatchedWS; } catch (e) { /* 忽略 */ }
+  }
+
+  /* ===================== 3. 请求（走全局 fetch，token 由登录层自动带） ===================== */
+  function getJSON(url) {
+    return window.fetch(url, { cache: 'no-store' }).then(function (res) {
+      return res.json().catch(function () { return null; }).then(function (d) {
+        return { ok: !!res.ok, status: res.status, d: d };
+      });
+    });
+  }
+
+  function refreshStorage() {
+    if (!S.mounted || document.hidden) return;
+    getJSON('/api/storage').then(function (r) {
+      if (r.status === 403) { S.deny = true; S.down = false; paint(); return; }
+      if (!r.ok || !r.d || !r.d.live) throw new Error('bad');
+      S.deny = false;
+      S.down = false;
+      S.loaded = true;
+      S.live = r.d.live;
+      if (r.d.crashes && typeof r.d.crashes.count === 'number') S.keepInfo = r.d.crashes;
+      paint();
+    }).catch(function () {
+      /* 后端没起 / 网断了：不清空上一次的数，只把「状态未知」摆出来 */
+      S.down = true;
+      paint();
+    });
+  }
+
+  function refreshCrashes() {
+    if (!S.mounted || document.hidden) return;
+    getJSON('/api/crashes?limit=20').then(function (r) {
+      if (r.status === 403) { S.deny = true; S.down = false; paint(); return; }
+      if (!r.ok || !r.d || typeof r.d.count !== 'number') throw new Error('bad');
+      S.deny = false;
+      S.down = false;
+      S.loaded = true;
+      S.crashes = r.d;
+      paint();
+    }).catch(function () {
+      S.down = true;
+      paint();
+    });
+  }
+
+  /* 在线时长：socket 还没来时用 snapshot 先垫一个值，之后全靠 WS 帧 */
+  function seedUptime() {
+    getJSON('/api/snapshot').then(function (r) {
+      if (!r.ok || !r.d) return;
+      if (typeof r.d.uptime === 'number' && isFinite(r.d.uptime) && S.up === null) {
+        S.up = r.d.uptime;
+        S.upAt = Date.now();
+        paintUp();
+      }
+    }).catch(function () { /* 没有就算了，WS 帧一到就有 */ });
+  }
+
+  /* ===================== 4. 绘制 ===================== */
+  function paintUp() {
+    if (!els.up) return;
+    if (S.up === null) { els.up.textContent = '--'; els.up.className = 'cc-v dim'; return; }
+    /* 帧大约 1 秒一帧：两帧之间按本地时钟补上零头；断链超过 3 秒就冻住，不虚报 */
+    var extra = Math.min(3, Math.max(0, (Date.now() - S.upAt) / 1000));
+    els.up.textContent = fmtUp(S.up + extra);
+    els.up.className = 'cc-v';
+  }
+
+  function paintLive() {
+    if (!els.live) return;
+    var L = S.live;
+    if (!L) {
+      els.live.textContent = S.down ? '状态未知' : '读取中…';
+      els.live.className = 'cc-v' + (S.down ? ' warn' : ' dim');
+      els.err.hidden = true;
+      return;
+    }
+    if (L.enabled === false) {
+      els.live.textContent = '未开启';
+      els.live.className = 'cc-v dim';
+    } else {
+      var rows = (typeof L.rows === 'number') ? L.rows : 0;
+      els.live.textContent = (S.down ? '已停 · ' : '写中 · ') + rows + ' 行 · ' + fmtSize(L.size_kb);
+      els.live.className = 'cc-v' + (S.down ? ' warn' : '');
+    }
+    var n = Number(L.errors) || 0;
+    if (n > 0) {
+      els.err.hidden = false;
+      els.err.textContent = '写入异常 ' + n + ' 次（不影响采样）';
+    } else {
+      els.err.hidden = true;
+    }
+  }
+
+  function paintLast() {
+    if (!els.last) return;
+    var items = (S.crashes && S.crashes.items) || [];
+    var it = items[0];
+    els.last.textContent = '';
+    if (!it) {
+      els.last.textContent = S.down && !S.loaded ? '状态未知' : '本次运行以来没复位过';
+      els.last.className = 'cc-v' + (S.down ? ' warn' : ' dim');
+      return;
+    }
+    els.last.className = 'cc-v';
+    els.last.appendChild(document.createTextNode(fmtTime(it.time) || '--'));
+    els.last.appendChild(document.createTextNode(' '));
+    els.last.appendChild(badgeEl(it.reason));
+  }
+
+  function paintKeep() {
+    if (!els.keep) return;
+    var c = (S.crashes && typeof S.crashes.count === 'number') ? S.crashes.count
+          : (S.keepInfo && typeof S.keepInfo.count === 'number' ? S.keepInfo.count : null);
+    var keep = (S.crashes && S.crashes.keep) || (S.keepInfo && S.keepInfo.keep) || 20;
+    if (c === null) {
+      els.keep.textContent = S.down && !S.loaded ? '状态未知' : '--';
+      els.keep.className = 'cc-v' + (S.down ? ' warn' : ' dim');
+      return;
+    }
+    els.keep.textContent = '已留证 ' + c + ' 份 · 保留最近 ' + keep + ' 份';
+    els.keep.className = 'cc-v' + (c > 0 ? '' : ' dim');
+  }
+
+  function paintState() {
+    if (!els.state) return;
+    var text = '', kind = '';
+    if (S.deny) {
+      text = '当前角色无权查看';
+      kind = 'warn';
+    } else if (S.flash && Date.now() < S.flash.until) {
+      text = S.flash.text;
+      kind = S.flash.kind || '';
+    } else if (S.down) {
+      text = S.loaded ? '状态未知 · 后端没响应，下面是最后一次的数' : '状态未知 · 后端没响应';
+      kind = 'warn';
+    }
+    var changed = (els.state.textContent !== text) || (els.state.hidden === !!text);
+    els.state.textContent = text;
+    els.state.className = 'cc-state' + (kind ? ' ' + kind : '');
+    els.state.hidden = !text;
+  }
+
+  /* 卡片被限高时（手机上、或上方只剩 130px 的桌面），提示行会落在可视区外：
+     滚到它那儿，别让「已下载 / 下载失败」这种话悄悄消失 */
+  function showState() {
+    if (!els.card) return;
+    try {
+      if (els.card.scrollHeight - els.card.clientHeight > 4) els.card.scrollTop = els.card.scrollHeight;
+    } catch (e) {}
+  }
+
+  function note(text, kind) {
+    S.flash = { text: text, kind: kind || '', until: Date.now() + 6000 };
+    paintState();
+    /* 提示行是这一帧才插进去的，等布局完成再滚，否则滚到的是旧高度 */
+    if (window.requestAnimationFrame) requestAnimationFrame(showState);
+    setTimeout(showState, 80);
+    setTimeout(function () {
+      if (S.flash && Date.now() >= S.flash.until) {
+        paintState();
+        try { if (els.card) els.card.scrollTop = 0; } catch (e) {}
+      }
+    }, 6100);
+  }
+
+  function dlBtn(label, file) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cc-dl';
+    b.textContent = label;
+    if (file) b.setAttribute('data-file', file);
+    else { b.disabled = true; b.title = '这一份没有该文件'; }
+    return b;
+  }
+
+  function itemNode(it) {
+    var row = document.createElement('div');
+    row.className = 'cc-item';
+
+    var t = document.createElement('span');
+    t.className = 'cc-it-time';
+    t.textContent = fmtTime(it.time) || '--';
+
+    var meta = document.createElement('span');
+    meta.className = 'cc-it-meta';
+    var frames = (typeof it.rows === 'number') ? it.rows + ' 帧' : '帧数未知';
+    meta.textContent = frames + ' · ' + fmtSize(it.size_kb);
+
+    var dl = document.createElement('span');
+    dl.className = 'cc-it-dl';
+    dl.appendChild(dlBtn('CSV', it.has_csv === false ? '' : it.file));
+    dl.appendChild(dlBtn('JSON', it.meta_file || String(it.file || '').replace(/\.csv$/i, '.json')));
+
+    row.appendChild(t);
+    row.appendChild(badgeEl(it.reason));
+    row.appendChild(meta);
+    row.appendChild(dl);
+    return row;
+  }
+
+  function paintList() {
+    if (!els.list) return;
+    /* 一次都没读到时先什么都不摆：这时候「查看最近 0 次」是个没意义的入口 */
+    if (!S.crashes) {
+      els.toggle.hidden = true;
+      els.list.hidden = true;
+      els.empty.hidden = true;
+      if (els.card) els.card.classList.remove('is-list');   // 数据没了就把抽屉收回去，别留个空罩子
+      return;
+    }
+    var items = S.crashes.items || [];
+    var head = items.slice(0, LIST_N);
+
+    /* 空状态：这是好事，不是错误 */
+    if (S.crashes.count === 0 || head.length === 0) {
+      els.toggle.hidden = true;
+      els.list.hidden = true;
+      els.empty.hidden = false;
+      if (els.card) els.card.classList.remove('is-list');
+      return;
+    }
+    els.empty.hidden = true;
+    els.toggle.hidden = false;
+
+    var sig = head.map(function (x) { return x.file + ':' + x.rows + ':' + x.reason; }).join('|');
+    if (sig !== S.listSig) {
+      S.listSig = sig;
+      els.list.textContent = '';
+      for (var i = 0; i < head.length; i++) els.list.appendChild(itemNode(head[i]));
+    }
+    els.toggle.setAttribute('aria-expanded', S.listOpen ? 'true' : 'false');
+    /* 展开后写上「共 N 条」：列表被限高时（手机上常见）不至于以为只剩这几条 */
+    els.toggle.firstChild.nodeValue = S.listOpen
+      ? ('收起（共 ' + head.length + ' 条）')
+      : ('查看最近 ' + head.length + ' 次');
+    els.list.hidden = !S.listOpen;
+    /* 展开时让这块盖在数据行上（卡内抽屉）：栅格给的格子高度是固定的，
+       列表塞在流里必然被下边缘切掉半行，抬起来自己滚就干净了 */
+    if (els.card) els.card.classList.toggle('is-list', !!S.listOpen);
+  }
+
+  function paintMini() {
+    if (els.mini) {
+      var c0 = (S.crashes && typeof S.crashes.count === 'number') ? S.crashes.count
+             : (S.keepInfo && typeof S.keepInfo.count === 'number' ? S.keepInfo.count : null);
+      if (c0 === null) { els.mini.textContent = S.down ? '状态未知' : '--'; }
+      else { els.mini.textContent = c0 > 0 ? '留证 ' + c0 + ' 份' : '没复位过'; }
+    }
+  }
+
+  function paint() {
+    if (!S.mounted) return;
+    paintUp();
+    paintLive();
+    paintLast();
+    paintKeep();
+    paintList();
+    paintMini();
+    paintState();
+  }
+
+  /* ===================== 5. 下载（带 token 取 blob，再交给浏览器存盘） ===================== */
+  /* 为什么不用 <a download>：登录态下每个 /api/* 都要 X-DFY-Token，裸链接带不上，
+       远端主人点了会 401。用 fetch 取 blob 再存，天然带 header。 */
+  function download(file, btn) {
+    if (!file) return;
+    if (btn) { btn.disabled = true; btn.textContent = '…'; }
+    var restore = function () {
+      if (!btn) return;
+      btn.disabled = false;
+      btn.textContent = /\.json$/i.test(file) ? 'JSON' : 'CSV';
+    };
+    window.fetch('/api/crashes/' + encodeURIComponent(file), { cache: 'no-store' }).then(function (res) {
+      if (!res.ok) throw new Error(res.status === 404 ? '文件不在了' : ('HTTP ' + res.status));
+      return res.blob();
+    }).then(function (blob) {
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = file;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+        if (a.parentNode) a.parentNode.removeChild(a);
+      }, 1500);
+      note('已下载 ' + file, 'ok');
+      restore();
+    }).catch(function (err) {
+      note('下载失败：' + (err && err.message ? err.message : '连不上后端'), 'bad');
+      restore();
+    });
+  }
+
+  /* ===================== 6. 位置：交给主栅格 =====================
+     以前这张卡是 fixed 浮层，只能往上挤；1280×800 上右栏从 y=17 排到 y=780，
+     根本没有空位，硬塞就压在「叫醒一次 / 一键待机」上 —— 那俩正是出事后最常用的。
+     现在改成 .dash 里的一个正式格子（grid-area: crash），由布局分配位置：
+     不重叠、不需要脚本算坐标、任何视口都不会挡住别人的按钮。 */
+
+  /* ===================== 7. 建 / 拆 ===================== */
+  function build() {
+    if (els.card) return;
+    /* 挂进主栅格（.dash）当一格，而不是浮在 body 上：位置交给布局算 */
+    var host = document.querySelector('.dash') || $(MOUNT_ID) || document.body;
+
+    var card = document.createElement('section');
+    card.className = 'crash-card';
+    card.id = 'crashCard';
+    card.setAttribute('aria-label', '崩溃与留证');
+    card.innerHTML =
+      '<div class="cc-head">' +
+        '<span class="cc-title">崩溃与留证</span>' +
+        '<span class="cc-mini" id="ccMini">--</span>' +
+      '</div>' +
+      '<div class="cc-body">' +
+        '<div class="cc-row"><span class="cc-k">在线</span><span class="cc-v dim" id="ccUp">--</span></div>' +
+        '<div class="cc-row"><span class="cc-k">落盘</span><span class="cc-v dim" id="ccLive">读取中…</span></div>' +
+        '<div class="cc-err" id="ccLiveErr" hidden></div>' +
+        '<div class="cc-row"><span class="cc-k">最近复位</span><span class="cc-v dim" id="ccLast">--</span></div>' +
+        '<div class="cc-row"><span class="cc-k">留证</span><span class="cc-v dim" id="ccKeep">--</span></div>' +
+        '<div class="cc-more">' +
+          '<button class="cc-toggle" id="ccToggle" type="button" aria-expanded="false" hidden>查看最近 5 次<i></i></button>' +
+          '<span class="cc-empty" id="ccEmpty" hidden>还没有复位记录（这是好事）</span>' +
+          '<div class="cc-list" id="ccList" hidden></div>' +
+        '</div>' +
+        '<div class="cc-state" id="ccState" role="status" aria-live="polite" hidden></div>' +
+      '</div>';
+    host.appendChild(card);
+
+    els.card = card;
+    els.mini = card.querySelector('#ccMini');
+    els.up = card.querySelector('#ccUp');
+    els.live = card.querySelector('#ccLive');
+    els.err = card.querySelector('#ccLiveErr');
+    els.last = card.querySelector('#ccLast');
+    els.keep = card.querySelector('#ccKeep');
+    els.toggle = card.querySelector('#ccToggle');
+    els.empty = card.querySelector('#ccEmpty');
+    els.list = card.querySelector('#ccList');
+    els.state = card.querySelector('#ccState');
+
+    els.toggle.addEventListener('click', function () {
+      S.listOpen = !S.listOpen;
+      paintList();
+      if (S.listOpen) {
+        refreshCrashes();
+        /* 地方不够时整张卡会滚动：点了「查看」就把列表滚进视野。
+           只溢出一点点就不滚了 —— 宁可下面露出半行，也别把标题滚走 */
+        try {
+          var over = els.card.scrollHeight - els.card.clientHeight;
+          els.card.scrollTop = (over > 60) ? Math.max(0, els.toggle.offsetTop - 2) : 0;
+        } catch (e) {}
+      } else {
+        try { els.card.scrollTop = 0; } catch (e) {}
+      }
+    });
+
+    /* 下载按钮是动态生成的，统一走事件委托 */
+    els.list.addEventListener('click', function (e) {
+      var n = e.target;
+      while (n && n !== els.list && !(n.tagName === 'BUTTON' && n.getAttribute('data-file'))) n = n.parentNode;
+      if (n && n !== els.list && n.tagName === 'BUTTON') {
+        download(n.getAttribute('data-file'), n);
+      }
+    });
+  }
+
+  function unmount() {
+    if (S.tickRec) { clearInterval(S.tickRec); S.tickRec = null; }
+    if (S.tickCrash) { clearInterval(S.tickCrash); S.tickCrash = null; }
+    if (S.tickUp) { clearInterval(S.tickUp); S.tickUp = null; }
+    if (els.card && els.card.parentNode) els.card.parentNode.removeChild(els.card);
+    els = {};
+    S.mounted = false;
+  }
+
+  function mount() {
+    if (S.mounted) return;
+    S.mounted = true;
+    build();
+    refreshStorage();
+    refreshCrashes();
+    seedUptime();
+
+    S.tickUp = setInterval(paintUp, 1000);
+    S.tickRec = setInterval(refreshStorage, REC_MS);
+    S.tickCrash = setInterval(refreshCrashes, CRASH_MS);
+  }
+
+  whenReady(mount);
 })();
 </script>
 
@@ -4700,6 +5223,8 @@
      ====================================================================== -->
 <div id="wakeMount"></div>
 
+<div id="crashMount"></div>
+
 <div class="ctldock" id="ctlDock">
   <div class="ctldock-title">遥控面板<span>REMOTE</span></div>
 
@@ -5623,6 +6148,7 @@
         "status chart"
         "logs   logs"
         "gauges counter"
+        "crash  crash"
         "chat   drive";
       gap:10px;
       padding:10px calc(208px + env(safe-area-inset-right)) 14px calc(12px + env(safe-area-inset-left));
@@ -6004,7 +6530,7 @@
 
   .dash{
     grid-template-columns: minmax(0,1fr);
-    grid-template-areas: "status" "chart" "logs";
+    grid-template-areas: "status" "chart" "crash" "logs";
     gap:7px;
     padding:6px calc(218px + env(safe-area-inset-right)) 8px calc(6px + env(safe-area-inset-left));
   }
@@ -6454,6 +6980,7 @@ body.guest-solo #ctlDock .ctl-warn{
   .area-chart{ grid-area:chart; min-height:0; }
   .area-logs{ grid-area:logs; min-height:0; max-height:none; height:auto; }
   .area-gauges, .area-counter, .area-chat, .area-drive{ display:none !important; }
+  .crash-card{ display:none !important; }   /* 这个断点右栏整块让给遥控，没地方放 */
   .panel{ padding:6px 8px; }
   .panel-head{ margin-bottom:4px; min-height:0; }
   .panel-title{ font-size:10px; letter-spacing:1px; }
@@ -7363,6 +7890,220 @@ body.guest-solo #ctlDock .ctl-warn{
   .wk-vol-num{ font-size:10.5px; }
   .wk-status{ margin-top:5px; padding-top:4px; font-size:9px; }
   .wk-fold{ width:20px; height:20px; }
+}
+</style>
+
+<style id="crash-css">
+/* ======================================================================
+   [CRASH 1.0] 崩溃与留证卡片（2026-12-04）
+   只读：GET /api/crashes、GET /api/storage、GET /api/crashes/{file}
+   位置：叠在「语音唤醒」卡片上方（遥控面板最近处留给要动手的开关）
+   徽标颜色只用在文字与边框上，卡片本身不铺底色
+   ====================================================================== */
+
+#crashMount{ display:contents; }
+
+.crash-card{
+  grid-area:crash;               /* 主栅格里的一格：位置由布局分配，不做浮层 */
+  position:relative;
+  display:flex; flex-direction:column;
+  min-height:0; min-width:0;
+  padding:11px 13px 12px;
+  border:1px solid rgba(0,229,255,.22);
+  border-radius:4px;
+  background:linear-gradient(160deg, rgba(9,14,21,.985), rgba(5,8,13,.975));
+  box-shadow:0 0 20px rgba(0,229,255,.10), 0 0 0 1px rgba(0,0,0,.55) inset;
+  font-family:var(--mono);
+  font-size:11px;
+  color:#c6d8e8;
+  -webkit-tap-highlight-color:transparent;
+  /* 空间不够时这张卡会被限高（内部滚动）：给条细滚动条，别让人以为内容就这么多 */
+  scrollbar-width:thin;
+  scrollbar-color:rgba(0,229,255,.38) transparent;
+}
+.crash-card::-webkit-scrollbar{ width:5px; }
+.crash-card::-webkit-scrollbar-track{ background:transparent; }
+.crash-card::-webkit-scrollbar-thumb{ background:rgba(0,229,255,.34); border-radius:3px; }
+.crash-card[hidden]{ display:none !important; }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* ======================= 标题行 ======================= */
+.cc-head{ display:flex; align-items:center; gap:6px; margin-bottom:5px; }
+.cc-title{
+  flex:1 1 auto; min-width:0;
+  font-size:10.5px; font-weight:700; letter-spacing:1.4px;
+  color:var(--cy); text-shadow:0 0 12px rgba(0,229,255,.45);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.cc-mini{ display:none; flex:0 0 auto; font-size:9.5px; letter-spacing:.3px; color:#9db0c2; white-space:nowrap; }
+
+
+
+
+
+
+
+/* ======================= 四行数据 ======================= */
+.cc-body{ display:block; flex:1 1 auto; min-height:0; overflow:auto; }
+.crash-card .cc-head{ flex:0 0 auto; }
+
+/* 列表抽屉：从标题行下面铺满整卡，自己滚，标题行始终露着 */
+.crash-card.is-list .cc-more{
+  position:absolute; left:0; right:0; top:30px; bottom:0; z-index:3;
+  margin:0; padding:7px 12px 10px; overflow:auto;
+  background:linear-gradient(160deg, rgba(9,14,21,.995), rgba(5,8,13,.995));
+  border-top:1px solid rgba(0,229,255,.16);
+  border-radius:0 0 4px 4px;
+}
+.crash-card.is-list .cc-more .cc-toggle{ position:sticky; top:0; background:rgba(9,14,21,.98); z-index:1; }
+.cc-row{ display:flex; align-items:baseline; gap:6px; min-height:16px; padding:1px 0; }
+.cc-k{
+  flex:0 0 40px; font-size:9px; letter-spacing:.3px; color:#7f93a6;
+  white-space:nowrap;
+}
+.cc-v{
+  flex:1 1 auto; min-width:0;
+  font-size:10px; line-height:1.4; color:#c6d8e8;
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.cc-v.dim{ color:#5c6f81; }
+.cc-v.warn{ color:var(--warn); }
+.cc-v.bad{ color:var(--danger); }
+
+/* 落盘异常：不挤占主行，另起一行红字 */
+.cc-err{
+  display:block; margin:1px 0 2px 46px;
+  font-size:9px; line-height:1.35; color:rgba(255,45,85,.92);
+}
+.cc-err[hidden]{ display:none !important; }
+
+/* ======================= 原因徽标（只染文字与边框） ======================= */
+.cc-badge{
+  display:inline-block; flex:0 0 auto;
+  padding:0 4px; border-radius:2px;
+  border:1px solid currentColor;
+  font-size:8.5px; line-height:12px; letter-spacing:.3px;
+  background:transparent;
+  vertical-align:1px;
+}
+.cc-badge.b-gray{ color:#93a7b9; }
+.cc-badge.b-red{ color:var(--danger); }
+.cc-badge.b-orange{ color:#ff9f43; }
+
+/* ======================= ⑤ 折叠列表 ======================= */
+.cc-more{ margin-top:4px; padding-top:4px; border-top:1px dashed rgba(255,255,255,.10); }
+.cc-toggle{
+  display:flex; align-items:center; gap:4px;
+  width:100%; padding:0; margin:0; cursor:pointer;
+  font-family:inherit; font-size:9.5px; letter-spacing:.3px;
+  color:#8fa4b8; background:transparent; border:0; text-align:left;
+}
+.cc-toggle:hover{ color:#dff3ff; }
+.cc-toggle[hidden]{ display:none !important; }
+.cc-toggle i{
+  width:6px; height:6px; margin-top:-2px;
+  border-right:1.4px solid currentColor; border-bottom:1.4px solid currentColor;
+  transform:rotate(45deg);
+  transition:transform .15s;
+}
+.cc-toggle[aria-expanded="true"] i{ margin-top:2px; transform:rotate(-135deg); }
+.cc-empty{ display:block; font-size:9.5px; color:#8fa4b8; }
+.cc-empty[hidden]{ display:none !important; }
+
+.cc-list{
+  margin-top:4px; max-height:152px; overflow-y:auto;
+  -webkit-overflow-scrolling:touch;
+}
+.cc-list[hidden]{ display:none !important; }
+.cc-item{
+  display:grid; grid-template-columns:1fr auto; gap:0 6px;
+  padding:2px 0; border-bottom:1px solid rgba(255,255,255,.05);
+}
+.cc-item:last-child{ border-bottom:0; }
+.cc-it-time{
+  font-size:9px; color:#c6d8e8; font-variant-numeric:tabular-nums;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.cc-it-meta{ font-size:8.5px; color:#7f93a6; white-space:nowrap; }
+.cc-it-dl{ display:flex; gap:4px; justify-content:flex-end; }
+.cc-dl{
+  padding:1px 5px; cursor:pointer;
+  font-family:inherit; font-size:8.5px; line-height:13px; letter-spacing:.2px;
+  color:#9fd8ea; background:rgba(0,229,255,.07);
+  border:1px solid rgba(0,229,255,.26); border-radius:3px;
+}
+.cc-dl:hover{ color:#fff; background:rgba(0,229,255,.20); }
+.cc-dl:disabled{ opacity:.5; cursor:default; }
+
+/* ======================= 状态行（状态未知 / 空状态 / 下载反馈） ======================= */
+.cc-state{
+  margin-top:4px; font-size:9px; line-height:1.4;
+  color:#8fa4b8; overflow-wrap:anywhere;
+}
+.cc-state[hidden]{ display:none !important; }
+.cc-state.ok{ color:var(--ok); }
+.cc-state.warn{ color:var(--warn); }
+.cc-state.bad{ color:var(--danger); }
+
+/* ======================= 紧凑档：上方只剩 130 来 px 时压一压行高 ======================= */
+.crash-card.is-tight{ padding:5px 8px 6px; }
+.crash-card.is-tight .cc-head{ margin-bottom:2px; }
+.crash-card.is-tight .cc-title{ font-size:9.5px; letter-spacing:1px; }
+.crash-card.is-tight .cc-row{ min-height:13px; padding:0; }
+.crash-card.is-tight .cc-k{ flex-basis:38px; font-size:8.5px; }
+.crash-card.is-tight .cc-v{ font-size:9px; }
+.crash-card.is-tight .cc-badge{ font-size:8px; line-height:10px; padding:0 3px; }
+.crash-card.is-tight .cc-more{ margin-top:2px; padding-top:2px; }
+.crash-card.is-tight .cc-toggle{ font-size:9px; }
+.crash-card.is-tight .cc-list{ margin-top:2px; }
+.crash-card.is-tight .cc-item{ padding:1px 0; gap:0 4px; }
+.crash-card.is-tight .cc-it-time{ font-size:8.5px; }
+.crash-card.is-tight .cc-it-meta{ font-size:8px; }
+.crash-card.is-tight .cc-dl{ padding:0 4px; font-size:8px; line-height:12px; }
+.crash-card.is-tight .cc-state{ margin-top:2px; font-size:8.5px; }
+
+/* ======================= 手机（<700px）：贴遥控圆钮上方，指头够得着 ======================= */
+@media (max-width:699px){
+  .crash-card{
+    width:auto;                     /* 单列时铺满，别再套浮层的宽度/偏移 */
+    min-height:150px;
+  }
+  .cc-k{ flex-basis:44px; font-size:9.5px; }
+  .cc-v{ font-size:10.5px; }
+  .cc-row{ min-height:20px; }
+  .cc-toggle{ min-height:32px; font-size:10px; }
+  .cc-dl{ padding:3px 8px; font-size:9.5px; line-height:16px; }
+  .cc-state{ font-size:9.5px; }
+  /* 遥控浮层打开时让位给摇杆与面板，和语音唤醒卡同一套规矩 */
+  body.remote-open .crash-card{ display:none; }
+}
+
+/* ======================= 矮横屏（掌机模式）：压缩，别压住驾驶条 ======================= */
+@media (orientation:landscape) and (max-height:560px){
+  .crash-card{ width:auto; padding:6px 9px 7px; }
+  .cc-head{ margin-bottom:3px; }
+  .cc-title{ font-size:9.5px; letter-spacing:1px; }
+  .cc-row{ min-height:14px; }
+  .cc-k{ flex-basis:38px; font-size:8.5px; }
+  .cc-v{ font-size:9px; }
+  .cc-list{ max-height:96px; }
+  .cc-toggle{ font-size:9px; }
 }
 </style>
 

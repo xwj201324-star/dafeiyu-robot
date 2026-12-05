@@ -37,8 +37,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GIT = "D:/esp/git/cmd/git.exe" if os.path.exists("D:/esp/git/cmd/git.exe") else "git"
 
 # 角色 → 允许的域（和 协同协议.md 第二节一致；改这里必须同步改协议）
+#
+# 注意 backend 包含 frontend：它是**集成者**（负责验收与合并），必须能把别人改好的
+# 前端文件提交上去。这个脚本管的是「提交/合并」权限，不是「改文件」权限——
+# 改文件权限仍按 工程规范.md 三b，靠 diff 审查。2026-12-05 测试时因这里少了 frontend，
+# 后端提交前端交付被自己拦下，才发现"提交权在后端"和"后端不许碰 web/"是矛盾的。
 ROLE_DOMAINS = {
-    "backend": {"backend", "tools", "contract", "docs", "firmware"},
+    "backend": {"backend", "tools", "contract", "docs", "frontend", "firmware"},
     "coordinator": {"docs"},
     "frontend": {"frontend"},
     "AYAN": {"backend", "tools", "contract", "docs", "frontend", "firmware"},

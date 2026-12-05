@@ -3131,6 +3131,13 @@
     row.appendChild(badgeEl(it.reason));
     row.appendChild(meta);
     row.appendChild(dl);
+    if (it.suspect != null && String(it.suspect).trim() !== '') {
+      var susp = document.createElement('span');
+      susp.className = 'cc-it-suspect';
+      susp.textContent = '⚠ 疑似测试数据';
+      susp.title = String(it.suspect);
+      row.appendChild(susp);
+    }
     return row;
   }
 
@@ -3158,7 +3165,7 @@
     els.empty.hidden = true;
     els.toggle.hidden = false;
 
-    var sig = head.map(function (x) { return x.file + ':' + x.rows + ':' + x.reason; }).join('|');
+    var sig = head.map(function (x) { return x.file + ':' + x.rows + ':' + x.reason + ':' + (x.suspect || ''); }).join('|');
     if (sig !== S.listSig) {
       S.listSig = sig;
       els.list.textContent = '';
@@ -8068,6 +8075,7 @@ body.guest-solo #ctlDock .ctl-warn{
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 .cc-it-meta{ font-size:8.5px; color:#7f93a6; white-space:nowrap; }
+.cc-it-suspect{ grid-column:1 / -1; font-size:8.5px; line-height:1.35; color:#7f93a6; }
 .cc-it-dl{ display:flex; gap:4px; justify-content:flex-end; }
 .cc-dl{
   padding:1px 5px; cursor:pointer;
@@ -8102,6 +8110,7 @@ body.guest-solo #ctlDock .ctl-warn{
 .crash-card.is-tight .cc-item{ padding:1px 0; gap:0 4px; }
 .crash-card.is-tight .cc-it-time{ font-size:8.5px; }
 .crash-card.is-tight .cc-it-meta{ font-size:8px; }
+.crash-card.is-tight .cc-it-suspect{ font-size:8px; }
 .crash-card.is-tight .cc-dl{ padding:0 4px; font-size:8px; line-height:12px; }
 .crash-card.is-tight .cc-state{ margin-top:2px; font-size:8.5px; }
 

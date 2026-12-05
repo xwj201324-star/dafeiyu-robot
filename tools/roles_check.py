@@ -73,8 +73,14 @@ FORBIDDEN_ALWAYS = [
 
 
 def domain_of(path):
+    """按最长前缀匹配。
+
+    坑（2026-12-05 测试发现）：规则表里 `web/` 写在 `web/前端约定.md` 前面时，
+    契约文件会被误判成 frontend 域，于是后端提交契约就被自己拦了。
+    按前缀长度从长到短匹配，更具体的规则永远优先。
+    """
     p = path.replace("\\", "/")
-    for pref, dom in DOMAIN_RULES:
+    for pref, dom in sorted(DOMAIN_RULES, key=lambda x: -len(x[0])):
         if p == pref or p.startswith(pref):
             return dom
     if p.endswith(".md"):

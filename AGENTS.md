@@ -1,5 +1,12 @@
 # 本机工作约定（必须遵守）
 
+## 〇、开工先读这两份（2026-12-05 加，优先于本文其余部分）
+
+1. **`协同协议.md`** —— 多窗口/多 Agent 的域分工、开工令模板、三行回执、冲突裁决
+2. **`工程规范.md` 三b** —— 谁能改哪些文件、禁止清单 5 条
+
+规矩都在文件里，不要在记忆里找；文件没有的就问主人，不要猜。
+
 ## 一、磁盘铁律
 **所有会产生大文件 / 占空间的操作，一律走 D 盘，禁止写 C 盘。**
 
@@ -37,6 +44,9 @@ C 盘空间紧张（2026-11-04 时仅剩 13GB），页面文件占 15GB，不要
   - 人格：`personas/dafeiyu.md`（默认）、`personas/ay.md`（AY/恋人）
   - 语音样本：`modules-data/tts-api/voices/`
 - TTS：小米 MiMo `https://api.xiaomimimo.com/v1`，模型 `mimo-v2.5-tts-voiceclone`（限时免费）
+- ESP32 本地 ASR：`D:\Aurabot\work\esp32\asr_server.py`，venv `asr-venv`，端口 8767，开机自启走 `autostart-asr.ps1`
+  - faster-whisper large-v3，常驻约 2.8GB，是翻唱撞 `_ArrayMemoryError` 的主因；已加 `POST /unload` 和空闲 10 分钟自动卸载（`ASR_IDLE_SEC`），但实测卸载只还显存、物理内存几乎不还，真紧张时只能停进程
+  - 任务管理器里它是「父进程 4MB + 子进程 2.8GB」两个 python，**那 4MB 的不是僵尸，杀父进程会把服务一起带走**（2026-12-04 踩过）
 - 翻唱/RVC：`D:\Aurabot\rvc`，环境 `env\`，Applio `Applio\`，分离模型 `separator-models\`
 - 训练注意：RTX 5060 是 sm_120，训练前必须设 `TORCH_CUDA_ARCH_LIST=12.0`，否则 ptxas 会因编译内核吃爆内存。
 
@@ -47,6 +57,8 @@ C 盘空间紧张（2026-11-04 时仅剩 13GB），页面文件占 15GB，不要
 - 系统 Python：`C:\Users\Ayan\AppData\Local\Programs\Python\Python314\python.exe`
 
 ## 四、干活效率守则（省 token，必须遵守）
+
+0. **只做被明确要求的事**（2026-12-04 用户明确要求）：不许擅自扩大范围——不主动停、杀、改用户正在跑的服务、进程、脚本。发现别的东西占资源，**先报告再问**，不许自己动手清理。ESP32 小车那套（`asr_server.py` / `venv-monitor` / 串口 / 8767 / 8000）**很重要**，没有明确指示一律不许碰。
 用户对成本敏感，这里每条都是硬要求：
 
 1. **少读整段**：日志/文件只取需要的几行（`Select-String -Pattern` 命中行、`-Tail 5`），禁止整文件 dump、禁止全目录递归扫描后打印。
